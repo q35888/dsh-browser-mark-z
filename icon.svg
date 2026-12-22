@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" role="img" aria-label="Page Mark Z">
+  <defs>
+    <linearGradient id="bmBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#162036"/>
+      <stop offset="100%" stop-color="#0d1322"/>
+    </linearGradient>
+    <linearGradient id="bmFrame" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="172" height="172" rx="42" fill="url(#bmBg)" stroke="#29395a" stroke-width="3"/>
+
+  <!-- Outer viewfinder corners -->
+  <g fill="none" stroke="url(#bmFrame)" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M40 66V50a10 10 0 0 1 10-10h16"/>
+    <path d="M114 40h16a10 10 0 0 1 10 10v16"/>
+    <path d="M40 114v16a10 10 0 0 0 10 10h16"/>
+  </g>
+
+  <!-- Inner resizable dashed selection box with emerald highlight accent -->
+  <rect x="56" y="56" width="68" height="68" rx="10" fill="#3b82f6" fill-opacity="0.14" stroke="#34d399" stroke-width="5" stroke-dasharray="11 9"/>
+
+  <!-- Corner resize handles -->
+  <circle cx="56" cy="56" r="6" fill="#f8fafc" stroke="#3b82f6" stroke-width="3"/>
+  <circle cx="124" cy="56" r="6" fill="#f8fafc" stroke="#3b82f6" stroke-width="3"/>
+  <circle cx="56" cy="124" r="6" fill="#f8fafc" stroke="#3b82f6" stroke-width="3"/>
+
+  <!-- Signature Z badge -->
+  <g transform="translate(120, 120)">
+    <rect x="-3" y="-3" width="52" height="52" rx="16" fill="#0d1322"/>
+    <rect x="2" y="2" width="42" height="42" rx="12" fill="#ffffff"/>
+    <path d="M14 14H32L15.5 32H32" fill="none" stroke="#0f172a" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

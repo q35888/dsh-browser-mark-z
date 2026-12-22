@@ -1,0 +1,80 @@
+{
+  "name": "dsh-browser-mark-z",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "页面批注 Z — DeepSeek Harness 侧边栏浏览器可视化批注插件：支持元素选块与 8 手柄可调大小框选批注，宿主浮层免疫原生弹窗与毛玻璃虚化遮罩，提供截图画质/范围/上下文详细度设置、本地缓存管理与对话内回执卡片。",
+  "license": "MIT",
+  "author": "q35888",
+  "homepage": "https://github.com/q35888/dsh-browser-mark-z#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/q35888/dsh-browser-mark-z.git"
+  },
+  "bugs": {
+    "url": "https://github.com/q35888/dsh-browser-mark-z/issues"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org",
+    "access": "public"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "browser",
+    "annotation",
+    "screenshot",
+    "sidebar"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.4",
+    "node": ">=20"
+  },
+  "scripts": {
+    "build:client": "node scripts/build-client.mjs",
+    "watch:client": "node scripts/build-client.mjs --watch",
+    "test": "node --test test/*.test.mjs",
+    "verify": "npm run build:client && npm test",
+    "prepublishOnly": "npm run verify"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.12"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "imports": {
+    "#shared/*": "./src/shared/*",
+    "#host/*": "./src/host/*",
+    "#client/*": "./src/client/*"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "src",
+    "locale",
+    "icon.svg",
+    "assets",
+    "docs/screenshots",
+    "screenshots.json",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}

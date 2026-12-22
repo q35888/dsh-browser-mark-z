@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Page Mark Z",
+    "description": "Visual annotation plugin for the DeepSeek Harness right-sidebar browser. Pick individual DOM elements or drag an 8-handle resizable region box to comment. Rendered in the DSH host overlay so it stays clickable above native top-layer dialogs and blurred modal backdrops, with Settings controls for image quality, scope, context detail, local screenshot cache, and inline chat receipt cards."
+  }
+}

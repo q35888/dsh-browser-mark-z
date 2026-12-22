@@ -1,0 +1,4 @@
+- insert:
+    - id: browser-mark
+      name: dsh-browser-mark-z
+      config: {}
