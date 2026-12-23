@@ -34,6 +34,7 @@ const initialState = {
   overviewShot: '',
   overviewShots: [],
   items: [],
+  livePins: {}, // id -> { visible, rect, clip }（仅用于页面标记框实时渲染，不污染快照 rect）
   sending: false,
   syncing: false,
   receipt: null,
@@ -168,6 +169,7 @@ export function setActiveSessionId(sessionId) {
     mode: 'browse',
     snapshotId: '',
     items: [],
+    livePins: {},
     overviewShot: '',
     overviewShots: [],
     receipt: null,
@@ -290,6 +292,7 @@ function applyHostSummary(pending) {
     rawSceneCache.clear()
     setState({
       items: [],
+      livePins: {},
       snapshotId: '',
       overviewShot: '',
       overviewShots: [],
@@ -478,6 +481,7 @@ export async function clearAllAnnotations() {
   setState({
     syncing: true,
     items: [],
+    livePins: {},
     overviewShot: '',
     overviewShots: [],
     snapshotId: '',
@@ -521,6 +525,44 @@ export async function updateItemRectsFromProbe(rectMap) {
   if (changed) setState({ items: nextItems })
 }
 
+function sameBox(a, b) {
+  if (!a && !b) return true
+  if (!a || !b) return false
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+}
+
+export function setLivePins(nextPins) {
+  if (!nextPins || typeof nextPins !== 'object') return
+  const prev = state.livePins || {}
+  const prevKeys = Object.keys(prev)
+  const nextKeys = Object.keys(nextPins)
+  let changed = prevKeys.length !== nextKeys.length
+  if (!changed) {
+    for (const k of nextKeys) {
+      const a = prev[k]
+      const b = nextPins[k]
+      if (
+        !a ||
+        !b ||
+        a.visible !== b.visible ||
+        (a.offscreenDir || null) !== (b.offscreenDir || null) ||
+        !sameBox(a.rect, b.rect) ||
+        !sameBox(a.clip, b.clip)
+      ) {
+        changed = true
+        break
+      }
+    }
+  }
+  if (changed) setState({ livePins: nextPins })
+}
+
+export function clearLivePins() {
+  if (Object.keys(state.livePins || {}).length > 0) {
+    setState({ livePins: {} })
+  }
+}
+
 export function dismissReceipt() {
   setState({ receipt: null, sendError: '' })
 }
@@ -538,6 +580,7 @@ export async function sendAllToAgent({ extraText = '' } = {}) {
       sending: false,
       receipt: { id: res.messageId, count: res.count, images: res.attachedImages },
       items: [],
+      livePins: {},
       snapshotId: '',
       highlightItemId: null,
       overviewShot: '',

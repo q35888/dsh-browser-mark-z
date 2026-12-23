@@ -61,8 +61,8 @@ export function createMarkChatNodeDefinition() {
   }
 }
 
-// 优先使用会话持久附件，支持点击弹出大图预览。
-function ReceiptImage({ attachment, loadImage, filename, className, alt, unavailable, zoomHint }) {
+// 优先使用会话持久附件，支持点击弹出大图预览；保留 overlay children（如编号角标）渲染能力。
+function ReceiptImage({ attachment, loadImage, filename, className, btnClassName, alt, unavailable, zoomHint, children }) {
   const [src, setSrc] = useState(() => attachment && loadImage?.peek?.(attachment) || '')
   const [failed, setFailed] = useState(false)
   const [triedFallback, setTriedFallback] = useState(false)
@@ -102,12 +102,25 @@ function ReceiptImage({ attachment, loadImage, filename, className, alt, unavail
     }
     setFailed(true)
   }
-  if (failed) return <span className="bm-chat-unavailable">{unavailable}</span>
-  if (!src) return null
+  if (failed) {
+    return (
+      <div className={`bm-tile-fallback ${btnClassName || ''}`}>
+        {children}
+        <span className="bm-chat-unavailable">{unavailable}</span>
+      </div>
+    )
+  }
+  if (!src) {
+    return (
+      <div className={`bm-tile-loading ${btnClassName || ''}`}>
+        {children}
+      </div>
+    )
+  }
   return (
     <button
       type="button"
-      className="bm-img-zoom-btn"
+      className={btnClassName ? `bm-img-zoom-btn ${btnClassName}` : 'bm-img-zoom-btn'}
       title={zoomHint || alt}
       onClick={(e) => {
         e.stopPropagation()
@@ -115,6 +128,7 @@ function ReceiptImage({ attachment, loadImage, filename, className, alt, unavail
       }}
     >
       <img className={className} src={src} alt={alt} onError={handleError} />
+      {children}
     </button>
   )
 }
@@ -125,6 +139,35 @@ function resolveDefaultExpand(pref, count) {
   return count <= 3
 }
 
+function extractHostLabel(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return ''
+  try {
+    const u = new URL(rawUrl)
+    if (u.protocol === 'file:') return 'local'
+    return u.host.replace(/^www\./, '')
+  } catch {
+    return ''
+  }
+}
+
+function buildPageContextLabel(pageUrl, pageTitle) {
+  const host = extractHostLabel(pageUrl)
+  const title = (pageTitle || '').trim()
+  if (host && title) return `${host} — ${title}`
+  return host || title
+}
+
+function buildTechTooltip(item) {
+  const parts = []
+  if (item.kind === 'region') {
+    if (item.rect?.width && item.rect?.height) parts.push(`${item.rect.width}×${item.rect.height} px`)
+  } else if (item.selector || item.label) {
+    parts.push(item.selector || item.label)
+  }
+  if (item.pageTitle) parts.push(item.pageTitle)
+  return parts.join(' · ')
+}
+
 export function ChatAnnotationCard({ node, loadImage, t }) {
   const data = node?.data || {}
   const items = Array.isArray(data.items) ? data.items : []
@@ -133,6 +176,8 @@ export function ChatAnnotationCard({ node, loadImage, t }) {
   const settingsHydrated = useMarkStore((s) => s.settingsHydrated)
   const userToggledRef = useRef(false)
   const [expanded, setExpanded] = useState(() => resolveDefaultExpand(expandPref, items.length))
+  const [activeTab, setActiveTab] = useState('marks')
+  const [focusScreen, setFocusScreen] = useState(0)
 
   // 配置从宿主异步拉取完成后，若用户尚未手动切换过该卡片，则立即同步折叠策略
   useEffect(() => {
@@ -140,16 +185,26 @@ export function ChatAnnotationCard({ node, loadImage, t }) {
     setExpanded(resolveDefaultExpand(expandPref, items.length))
   }, [expandPref, settingsHydrated, items.length])
 
+  useEffect(() => {
+    if (!focusScreen) return
+    const timer = setTimeout(() => setFocusScreen(0), 1400)
+    return () => clearTimeout(timer)
+  }, [focusScreen])
+
   const imageFor = name => data.attachments?.find(ref => ref.name === name)
 
   // 支持单屏与多屏总览图
   const overviewEntries = []
+  const sceneIndexByKey = new Map()
   const namedOverviews = (data.attachments || []).filter((ref) => /^page-mark-overview(?:-\d+)?\.jpg$/.test(ref?.name || ''))
   if (namedOverviews.length > 0) {
     namedOverviews.forEach((att, idx) => {
       const meta = data.overviewShots?.[idx]
+      if (meta?.sceneKey) sceneIndexByKey.set(meta.sceneKey, idx + 1)
       overviewEntries.push({
         key: att.name || `ov-${idx}`,
+        screenIndex: idx + 1,
+        pageTitle: meta?.pageTitle || '',
         attachment: att,
         filename: meta?.shot || (idx === 0 ? data.overviewShot : ''),
         alt: meta?.pageTitle ? `${t('receiptOverview')} · ${meta.pageTitle}` : t('receiptOverview'),
@@ -158,38 +213,114 @@ export function ChatAnnotationCard({ node, loadImage, t }) {
   } else if (data.overviewShot && !data.attachments?.length && data.attachedImages) {
     overviewEntries.push({
       key: 'ov-fallback',
+      screenIndex: 1,
+      pageTitle: data.pageTitle || '',
       attachment: null,
       filename: data.overviewShot,
       alt: t('receiptOverview'),
     })
   }
 
+  // 当历史消息未带 item.sceneKey 但多屏数量与批注条数一致时，不强行猜测，仅在有明确匹配时显示屏号
+  const multiScreen = overviewEntries.length > 1
   const zoomHint = t('ui.lightboxZoomHint')
+  const pageContext = buildPageContextLabel(data.pageUrl, data.pageTitle)
+  const hasAnyDetailShot = items.some((item) => {
+    const detail = imageFor(`page-mark-${item.index}-${item.kind === 'region' ? 'region' : 'element'}.jpg`)
+    return Boolean(detail || (item.shot && !data.attachments?.length && data.attachedImages))
+  })
+  const isSingleFeatured = items.length === 1 && hasAnyDetailShot
+  const gridColsClass = isSingleFeatured
+    ? 'is-single'
+    : items.length === 2
+      ? 'is-two'
+      : 'is-multi'
+
+  const toggleExpand = () => {
+    userToggledRef.current = true
+    setExpanded((v) => !v)
+  }
+
+  const switchTab = (nextTab) => {
+    setActiveTab(nextTab)
+    if (!expanded) {
+      userToggledRef.current = true
+      setExpanded(true)
+    }
+  }
+
+  const jumpToOverviewScreen = (screenIdx) => {
+    setActiveTab('overview')
+    setFocusScreen(screenIdx)
+    if (!expanded) {
+      userToggledRef.current = true
+      setExpanded(true)
+    }
+  }
 
   return (
     <div className="bm-chat-card">
-      <button
-        type="button"
-        className="bm-chat-card-head"
-        onClick={() => {
-          userToggledRef.current = true
-          setExpanded((v) => !v)
-        }}
-        aria-expanded={expanded ? 'true' : 'false'}
-        aria-controls={bodyId}
-      >
-        <span className="bm-pill-badge">
-          <IconMarkBadge size={12} />
-        </span>
-        <span className="bm-chat-card-title">
-          {t('receiptCount', { count: items.length })} · {data.attachedImages ? t('receiptImages', { count: data.attachedImages }) : t('receiptNoImages')}
-          {data.pageTitle ? <span className="bm-chat-card-page"> · {data.pageTitle}</span> : null}
-        </span>
-        <span className="bm-chat-confirmed">{t('receiptAdded')}</span>
-        <span className="bm-chat-card-toggle">
-          {expanded ? <IconChevronUp size={13} /> : <IconChevronDown size={13} />}
-        </span>
-      </button>
+      <div className="bm-chat-card-head">
+        <button
+          type="button"
+          className="bm-chat-head-main"
+          onClick={toggleExpand}
+          aria-expanded={expanded ? 'true' : 'false'}
+          aria-controls={bodyId}
+        >
+          <span className="bm-chat-head-icon" aria-hidden="true">
+            <IconMarkBadge size={12} />
+          </span>
+          <span className="bm-chat-card-title">{t('receiptCount', { count: items.length })}</span>
+          {!data.attachedImages ? (
+            <span className="bm-chat-head-muted">· {t('receiptNoImages')}</span>
+          ) : null}
+          {pageContext ? (
+            <>
+              <span className="bm-chat-head-dot" aria-hidden="true">·</span>
+              <span className="bm-chat-card-page" title={pageContext}>{pageContext}</span>
+            </>
+          ) : null}
+        </button>
+
+        <div className="bm-chat-head-actions">
+          {overviewEntries.length > 0 ? (
+            <div className="bm-chat-seg" role="tablist" aria-label={t('receiptOverview')}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={expanded && activeTab === 'marks'}
+                className={`bm-chat-seg-btn${expanded && activeTab === 'marks' ? ' is-active' : ''}`}
+                onClick={() => switchTab('marks')}
+              >
+                {t('ui.cardTabMarks')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={expanded && activeTab === 'overview'}
+                className={`bm-chat-seg-btn${expanded && activeTab === 'overview' ? ' is-active' : ''}`}
+                onClick={() => switchTab('overview')}
+              >
+                {overviewEntries.length > 1
+                  ? t('ui.cardTabOverviewCount', { count: overviewEntries.length })
+                  : t('ui.cardTabOverview')}
+              </button>
+            </div>
+          ) : null}
+          <button
+            type="button"
+            className="bm-chat-card-toggle"
+            onClick={toggleExpand}
+            aria-expanded={expanded ? 'true' : 'false'}
+            aria-controls={bodyId}
+            aria-label={t(expanded ? 'ui.cardToggleCollapse' : 'ui.cardToggleExpand')}
+            title={t(expanded ? 'ui.cardToggleCollapse' : 'ui.cardToggleExpand')}
+          >
+            {expanded ? <IconChevronUp size={14} /> : <IconChevronDown size={14} />}
+          </button>
+        </div>
+      </div>
 
       {data.extraText ? (
         <div className="bm-chat-extra">
@@ -200,58 +331,108 @@ export function ChatAnnotationCard({ node, loadImage, t }) {
 
       {expanded ? (
         <div id={bodyId} className="bm-chat-card-body">
-          {overviewEntries.length > 0 ? (
-            <div className={`bm-chat-overviews${overviewEntries.length > 1 ? ' is-multi' : ''}`}>
+          {activeTab === 'overview' && overviewEntries.length > 0 ? (
+            <div className={`bm-chat-overview-grid${overviewEntries.length === 1 ? ' is-single' : overviewEntries.length === 2 ? ' is-two' : ' is-multi'}`}>
               {overviewEntries.map((entry) => (
-                <div key={entry.key} className="bm-chat-overview">
+                <div
+                  key={entry.key}
+                  className={`bm-chat-overview-tile${focusScreen === entry.screenIndex ? ' is-focus' : ''}`}
+                >
                   <ReceiptImage
+                    btnClassName="bm-overview-img-btn"
+                    className="bm-overview-img"
                     attachment={entry.attachment}
                     loadImage={loadImage}
                     filename={entry.filename}
                     alt={entry.alt}
                     unavailable={t('receiptImageUnavailable')}
                     zoomHint={zoomHint}
-                  />
+                  >
+                    {multiScreen ? (
+                      <span className="bm-tile-badge is-screen">
+                        {t('ui.cardScreenIndex', { index: entry.screenIndex })}
+                      </span>
+                    ) : null}
+                  </ReceiptImage>
                 </div>
               ))}
             </div>
-          ) : null}
-          <ul className="bm-chat-list">
-            {items.map((item, idx) => {
-              const detail = imageFor(`page-mark-${item.index}-${item.kind === 'region' ? 'region' : 'element'}.jpg`)
-              const showDetail = Boolean(detail || (item.shot && !data.attachments?.length && data.attachedImages))
-              const showItemPage = item.pageTitle && item.pageTitle !== data.pageTitle
-              return (
-                <li key={item.id || idx} className="bm-chat-row">
-                  <span className={`bm-num-dot is-${item.kind || 'element'}`}>{item.index || idx + 1}</span>
-                  <span className={`bm-kind-tag is-${item.kind || 'element'}`}>
-                    {t(item.kind === 'region' ? 'receiptRegion' : 'receiptPick')}
-                  </span>
-                  {item.inModal ? <span className="bm-modal-tag">{t('receiptModal')}</span> : null}
-                  <div className="bm-chat-row-body">
-                    <div className="bm-chat-row-comment">{item.comment || t('receiptEmpty')}</div>
-                    <div className="bm-chat-row-meta">
-                      {item.kind === 'region'
-                        ? `${item.rect?.width || 0}×${item.rect?.height || 0} px`
-                        : item.selector || item.label}
-                      {showItemPage ? ` · ${item.pageTitle}` : ''}
+          ) : (
+            <div className={`bm-chat-gallery ${gridColsClass}`}>
+              {items.map((item, idx) => {
+                const indexNum = item.index || idx + 1
+                const kind = item.kind === 'region' ? 'region' : 'element'
+                const detail = imageFor(`page-mark-${indexNum}-${kind}.jpg`)
+                const showDetail = Boolean(detail || (item.shot && !data.attachments?.length && data.attachedImages))
+                const screenIndex = multiScreen && item.sceneKey ? (sceneIndexByKey.get(item.sceneKey) || 0) : 0
+                const kindLabel = t(kind === 'region' ? 'receiptRegion' : 'receiptPick')
+                const techHint = buildTechTooltip(item)
+                const commentText = (item.comment || '').trim()
+                const lightCaption = commentText
+                  ? `#${indexNum} · ${commentText}`
+                  : t('receiptDetail', { index: indexNum })
+
+                return (
+                  <article
+                    key={item.id || idx}
+                    className={`bm-chat-tile${showDetail ? ' has-thumb' : ' is-text-only'}${isSingleFeatured ? ' is-horizontal' : ''}`}
+                    title={techHint || undefined}
+                  >
+                    {showDetail ? (
+                      <div className="bm-tile-media">
+                        <ReceiptImage
+                          btnClassName="bm-tile-img-btn"
+                          className="bm-tile-img"
+                          attachment={detail}
+                          loadImage={loadImage}
+                          filename={item.shot}
+                          alt={lightCaption}
+                          unavailable={t('receiptImageUnavailable')}
+                          zoomHint={zoomHint}
+                        >
+                          <span className="bm-tile-badge">
+                            <span className={`bm-tile-dot is-${kind}`} aria-hidden="true" />
+                            <span>{indexNum}</span>
+                          </span>
+                          {item.inModal ? (
+                            <span className="bm-tile-modal-pill">{t('receiptModal')}</span>
+                          ) : null}
+                        </ReceiptImage>
+                      </div>
+                    ) : null}
+
+                    <div className="bm-tile-body">
+                      <div className={`bm-tile-comment${!commentText ? ' is-empty' : ''}`}>
+                        {!showDetail ? (
+                          <span className="bm-tile-inline-badge">
+                            <span className={`bm-tile-dot is-${kind}`} aria-hidden="true" />
+                            <span>{indexNum}</span>
+                          </span>
+                        ) : null}
+                        <span>{commentText || t('receiptEmpty')}</span>
+                      </div>
+                      <div className="bm-tile-foot">
+                        <span className="bm-tile-kind">
+                          {kindLabel}
+                          {!showDetail && item.inModal ? ` · ${t('receiptModal')}` : ''}
+                        </span>
+                        {screenIndex > 0 ? (
+                          <button
+                            type="button"
+                            className="bm-tile-screen-btn"
+                            onClick={() => jumpToOverviewScreen(screenIndex)}
+                            title={t('receiptOverview')}
+                          >
+                            {t('ui.cardScreenIndex', { index: screenIndex })}
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
-                  </div>
-                  {showDetail ? (
-                    <ReceiptImage
-                      className="bm-thumb"
-                      attachment={detail}
-                      loadImage={loadImage}
-                      filename={item.shot}
-                      alt={t('receiptDetail', { index: item.index || idx + 1 })}
-                      unavailable={t('receiptImageUnavailable')}
-                      zoomHint={zoomHint}
-                    />
-                  ) : null}
-                </li>
-              )
-            })}
-          </ul>
+                  </article>
+                )
+              })}
+            </div>
+          )}
         </div>
       ) : null}
     </div>

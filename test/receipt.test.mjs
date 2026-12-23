@@ -84,7 +84,7 @@ test('composer counts only pending annotations, not unrelated or already claimed
 
 test('receipt preserves extraText from source or trailing text blocks and multi-scene overviewShots', () => {
   const def = createMarkChatNodeDefinition()
-  const items = [{ id: 'a1', index: 1, comment: '改一下间距' }]
+  const items = [{ id: 'a1', index: 1, comment: '改一下间距', sceneKey: 's1' }]
   const source = buildSourceMeta(
     {
       items,
@@ -111,6 +111,7 @@ test('receipt preserves extraText from source or trailing text blocks and multi-
   const node = materialize(def, appended(msg, 90))
   assert.equal(node.data.extraText, '请顺便统一圆角')
   assert.equal(node.data.overviewShots.length, 2)
+  assert.equal(node.data.items[0].sceneKey, 's1')
 
   // 兼容旧消息：source 没有 extraText 字段时从 content[1] 兜底提取
   const legacyMsg = createMarkUserMessage({

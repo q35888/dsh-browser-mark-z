@@ -19,7 +19,7 @@ export function hasChatReceipt(chat, messageId) {
 
 export const receiptLocale = {
   zh: {
-    receiptCount: '页面批注 · {count} 条', receiptImages: '{count} 张截图', receiptNoImages: '未附图',
+    receiptCount: '{count} 条页面批注', receiptImages: '{count} 张截图', receiptNoImages: '未附图',
     receiptAdded: '已加入对话', receiptQueued: '{count} 条批注排队中', receiptSubmitted: '已提交 {count} 条批注',
     receiptError: '批注未确认：{reason}', receiptDismiss: '关闭提示', receiptOverview: '批注总览',
     receiptDetail: '局部截图 #{index}', receiptPick: '选块', receiptRegion: '框选', receiptModal: '弹窗',
@@ -27,7 +27,7 @@ export const receiptLocale = {
     receiptSendAll: '发送全部批注', receiptImageUnavailable: '截图暂不可用',
   },
   en: {
-    receiptCount: 'Page marks · {count}', receiptImages: 'Screenshots: {count}', receiptNoImages: 'No images attached',
+    receiptCount: '{count} page marks', receiptImages: 'Screenshots: {count}', receiptNoImages: 'No images',
     receiptAdded: 'Added to chat', receiptQueued: 'Marks queued: {count}', receiptSubmitted: 'Marks submitted: {count}',
     receiptError: 'Delivery unconfirmed: {reason}', receiptDismiss: 'Dismiss', receiptOverview: 'Annotated overview',
     receiptDetail: 'Detail #{index}', receiptPick: 'Element', receiptRegion: 'Region', receiptModal: 'Dialog',

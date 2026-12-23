@@ -81,6 +81,29 @@ function sanitizeStyles(styles) {
   return out
 }
 
+function sanitizeAnchor(anchor) {
+  if (!anchor || typeof anchor !== 'object') return null
+  const width = Math.max(1, cleanNum(anchor.width))
+  const height = Math.max(1, cleanNum(anchor.height))
+  const rawZoom = Number(anchor.captureZoom)
+  const captureZoom = Number.isFinite(rawZoom) && rawZoom > 0.1 && rawZoom < 10 ? rawZoom : 1
+  return {
+    selector: cleanText(anchor.selector, 420),
+    offsetX: cleanNum(anchor.offsetX),
+    offsetY: cleanNum(anchor.offsetY),
+    width,
+    height,
+    isScrollContainer: Boolean(anchor.isScrollContainer),
+    anchorScrollX: cleanNum(anchor.anchorScrollX),
+    anchorScrollY: cleanNum(anchor.anchorScrollY),
+    captureScrollX: cleanNum(anchor.captureScrollX),
+    captureScrollY: cleanNum(anchor.captureScrollY),
+    captureZoom,
+    inModal: Boolean(anchor.inModal),
+    modalSelector: cleanText(anchor.modalSelector, 420),
+  }
+}
+
 function collectBatchShotNames(batch) {
   const names = []
   if (!batch) return names
@@ -472,6 +495,8 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
         styles: item.styles,
         domSnippet: item.domSnippet,
         includedElements: item.includedElements,
+        anchor: item.anchor || null,
+        docId: item.docId || '',
         pageUrl: item.pageUrl || batch.pageUrl,
         pageTitle: item.pageTitle || batch.pageTitle,
         scrollX: cleanNum(item.scrollX),
@@ -559,6 +584,8 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
         styles: sanitizeStyles(raw.styles),
         domSnippet: cleanText(raw.domSnippet, 480),
         includedElements: sanitizeIncludedElements(raw.includedElements),
+        anchor: sanitizeAnchor(raw.anchor),
+        docId: cleanText(raw.docId, 80),
         pageUrl: itemPageUrl,
         pageTitle: itemPageTitle,
         scrollX,

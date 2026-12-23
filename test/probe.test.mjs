@@ -4,9 +4,13 @@ import {
   buildBatchRectsScript,
   buildProbeAtScript,
   buildProbeRegionScript,
+  buildTrackPinsScript,
+  isSamePageDocument,
+  normalizePageDocKey,
   probeBatchElementRects,
   probeElementAt,
   probeElementsInRect,
+  trackPinLayouts,
 } from '../src/client/core/webviewProbe.js'
 
 function createMockElement({
@@ -25,18 +29,31 @@ function createMockElement({
     nodeType: 1,
     tagName: tag.toUpperCase(),
     id,
+    isConnected: true,
+    hidden: false,
     classList: classes,
     innerText: text,
     textContent: text,
     parentElement: parent,
     children,
     ownerDocument: null,
+    scrollLeft: 0,
+    scrollTop: 0,
+    scrollWidth: rect.width,
+    scrollHeight: rect.height,
+    clientWidth: rect.width,
+    clientHeight: rect.height,
+    _attrs: { ...attrs },
+    hasAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this._attrs, name)
+    },
     getAttribute(name) {
-      return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null
+      return Object.prototype.hasOwnProperty.call(this._attrs, name) ? this._attrs[name] : null
     },
     getBoundingClientRect() {
-      return rect
+      return this._rect
     },
+    _rect: { ...rect, right: rect.left + rect.width, bottom: rect.top + rect.height },
     getRootNode() {
       return this.ownerDocument
     },
@@ -55,6 +72,12 @@ function createMockElement({
       visibility: 'visible',
       opacity: '1',
       position: 'static',
+      overflowX: 'visible',
+      overflowY: 'visible',
+      transform: 'none',
+      filter: 'none',
+      perspective: 'none',
+      contain: 'none',
       fontSize: '14px',
       fontWeight: '400',
       color: 'rgb(0, 0, 0)',
@@ -68,14 +91,20 @@ function createMockElement({
   return el
 }
 
-function runProbeInMockWindow(script, { elementsAtPoint, allElements = [], title = 'Modal Demo' }) {
+function runProbeInMockWindow(script, { elementsAtPoint, allElements = [], title = 'Modal Demo', scrollX = 0, scrollY = 0, innerWidth = 1000, innerHeight = 800 }) {
   const doc = {
     title,
+    defaultView: null,
     elementsFromPoint(x, y) {
       return typeof elementsAtPoint === 'function' ? elementsAtPoint(x, y) : elementsAtPoint
     },
     querySelectorAll(sel) {
-      return allElements.filter((el) => (sel.startsWith('#') && el.id === sel.slice(1)))
+      if (sel.startsWith('#')) return allElements.filter((el) => el.id === sel.slice(1))
+      if (sel.includes('dialog[open]')) return allElements.filter((el) => el.matches(sel))
+      return []
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null
     },
     getElementById(id) {
       return allElements.find((el) => el.id === id) || null
@@ -84,13 +113,16 @@ function runProbeInMockWindow(script, { elementsAtPoint, allElements = [], title
   for (const el of allElements) el.ownerDocument = doc
 
   const win = {
-    innerWidth: 1000,
-    innerHeight: 800,
+    innerWidth,
+    innerHeight,
+    scrollX,
+    scrollY,
     location: { href: 'http://127.0.0.1:5173/modal-test' },
     getComputedStyle(el) {
       return el._style
     },
   }
+  doc.defaultView = win
 
   const fn = new Function('window', 'document', 'CSS', `return ${script}`)
   return fn(win, doc, { escape: (s) => s })
@@ -204,7 +236,7 @@ test('probeElementAt converts host and guest coordinates accurately when webview
     getZoomFactor: () => 0.8,
     getBoundingClientRect: () => ({ width: 800, height: 600 }),
     executeJavaScript: async (script) => {
-      if (script.includes('window.__dshBrowserMarkProbeV2')) {
+      if (script.includes('window.__dshBrowserMarkProbeV4')) {
         const m = /probeAt\((\d+),\s*(\d+),\s*(\d+)\)/.exec(script)
         if (m) {
           receivedGuestPoint = { x: Number(m[1]), y: Number(m[2]), depth: Number(m[3]) }
@@ -275,4 +307,160 @@ test('probeElementsInRect scans full grid even when top rows have >10 small elem
   assert.ok(result)
   assert.equal(result.inModal, true)
   assert.equal(result.includedElements[0].selector, '#lower-submit')
+})
+
+test('trackPins keeps region boxes glued to content on scroll, hides off-screen pins, and respects modal close & internal scroll clip', () => {
+  // 1) 普通页面内容元素 + 框选区域锚点
+  const para = createMockElement({
+    tag: 'p',
+    id: 'release-p1',
+    text: '多屏总览更新说明',
+    rect: { left: 40, top: 120, width: 420, height: 80 },
+  })
+  // 2) 原生弹窗 + 弹窗内部可滚动列表
+  const dialog = createMockElement({
+    tag: 'dialog',
+    id: 'edit-modal',
+    attrs: { open: '', 'aria-label': '设置弹窗' },
+    rect: { left: 200, top: 100, width: 400, height: 300 },
+    style: { position: 'fixed' },
+    matchesFn: (sel) => sel.includes('dialog[open]'),
+  })
+  const modalBody = createMockElement({
+    tag: 'div',
+    id: 'modal-body',
+    rect: { left: 210, top: 150, width: 380, height: 200 },
+    style: { overflowY: 'auto' },
+    parent: dialog,
+  })
+  const modalRow = createMockElement({
+    tag: 'div',
+    id: 'modal-row-3',
+    text: '弹窗内第 3 项',
+    rect: { left: 220, top: 200, width: 320, height: 50 },
+    parent: modalBody,
+  })
+  dialog.children = [modalBody]
+  modalBody.children = [modalRow]
+
+  const allElements = [para, dialog, modalBody, modalRow]
+
+  // 框选普通页面段落：生成锚点
+  const pageRegionProbe = runProbeInMockWindow(
+    buildProbeRegionScript({ x: 30, y: 110, width: 440, height: 100 }),
+    { elementsAtPoint: [para], allElements, scrollY: 0 },
+  )
+  assert.equal(pageRegionProbe.anchor.selector, '#release-p1')
+  assert.equal(pageRegionProbe.anchor.offsetX, -10)
+  assert.equal(pageRegionProbe.anchor.offsetY, -10)
+
+  // 框选弹窗内条目：生成弹窗内锚点
+  const modalRegionProbe = runProbeInMockWindow(
+    buildProbeRegionScript({ x: 215, y: 195, width: 330, height: 60 }),
+    { elementsAtPoint: [modalRow, modalBody, dialog], allElements, scrollY: 0 },
+  )
+  assert.equal(modalRegionProbe.anchor.inModal, true)
+  assert.equal(modalRegionProbe.anchor.modalSelector, '#edit-modal')
+  assert.equal(modalRegionProbe.anchor.selector, '#modal-row-3')
+
+  const specs = [
+    { id: 'r-page', kind: 'region', rect: { x: 30, y: 110, width: 440, height: 100 }, scrollX: 0, scrollY: 0, inModal: false, anchor: pageRegionProbe.anchor },
+    { id: 'r-modal', kind: 'region', rect: { x: 215, y: 195, width: 330, height: 60 }, scrollX: 0, scrollY: 0, inModal: true, anchor: modalRegionProbe.anchor },
+    { id: 'r-fallback', kind: 'region', rect: { x: 20, y: 60, width: 200, height: 80 }, scrollX: 0, scrollY: 0, inModal: false, anchor: null },
+  ]
+
+  // 场景 A：底层页面向下滚动 300px（段落移至 top=-180，已滚出屏幕顶部；fixed 弹窗不动）
+  para._rect = { left: 40, top: -180, width: 420, height: 80, right: 460, bottom: -100 }
+  const afterPageScroll = runProbeInMockWindow(buildTrackPinsScript(specs), { allElements, scrollY: 300 })
+  assert.equal(afterPageScroll['r-page'].visible, false)
+  assert.equal(afterPageScroll['r-page'].offscreenDir, 'top')
+  assert.equal(afterPageScroll['r-fallback'].visible, false)
+  assert.equal(afterPageScroll['r-fallback'].offscreenDir, 'top')
+  // 弹窗里的框选纹丝不动，且裁剪区严格等于 modalBody 可视范围
+  assert.equal(afterPageScroll['r-modal'].visible, true)
+  assert.equal(afterPageScroll['r-modal'].offscreenDir, null)
+  assert.deepEqual(afterPageScroll['r-modal'].rect, { x: 215, y: 195, width: 330, height: 60 })
+  assert.deepEqual(afterPageScroll['r-modal'].clip, { x: 210, y: 150, width: 380, height: 200 })
+
+  // 场景 B：弹窗内部滚动，把 modalRow 向上滚出 modalBody 上边界（top=80，在 modalBody.top=150 上方）
+  modalRow._rect = { left: 220, top: 80, width: 320, height: 50, right: 540, bottom: 130 }
+  const afterModalInnerScroll = runProbeInMockWindow(buildTrackPinsScript(specs), { allElements, scrollY: 300 })
+  assert.equal(afterModalInnerScroll['r-modal'].visible, false)
+  assert.equal(afterModalInnerScroll['r-modal'].offscreenDir, 'top')
+
+  // 场景 C：弹窗内滚回中间，然后关闭弹窗（去掉 open 属性）→ 立刻隐藏
+  modalRow._rect = { left: 220, top: 200, width: 320, height: 50, right: 540, bottom: 250 }
+  delete dialog._attrs.open
+  const afterModalClose = runProbeInMockWindow(buildTrackPinsScript(specs), { allElements, scrollY: 300 })
+  assert.equal(afterModalClose['r-modal'].visible, false)
+  assert.equal(afterModalClose['r-modal'].offscreenDir, null)
+})
+
+test('normalizePageDocKey and isSamePageDocument keep Discourse/SPA scroll URL changes on the same document', () => {
+  assert.equal(
+    normalizePageDocKey('https://linux.do/t/topic/3408989/3?u=abc#post_5'),
+    'https://linux.do/t/topic/3408989',
+  )
+  assert.equal(
+    normalizePageDocKey('https://linux.do/t/topic/3408989/4'),
+    'https://linux.do/t/topic/3408989',
+  )
+  assert.equal(
+    normalizePageDocKey('https://linux.do/t/topic/3408989'),
+    'https://linux.do/t/topic/3408989',
+  )
+
+  const itemB = { id: 'b', docId: 'doc-1', pageUrl: 'https://linux.do/t/topic/3408989/3' }
+  // 滚到 4 楼时仍属于同一文档，绝不屏蔽块 B
+  assert.equal(isSamePageDocument(itemB, 'doc-1', 'https://linux.do/t/topic/3408989/4'), true)
+  // 重启恢复无 docId 时靠规范化键兜底匹配
+  assert.equal(isSamePageDocument({ id: 'b', pageUrl: 'https://linux.do/t/topic/3408989/3' }, '', 'https://linux.do/t/topic/3408989'), true)
+  // SPA 切到另一篇完全不同的帖子时正确隐藏
+  assert.equal(isSamePageDocument(itemB, 'doc-1', 'https://linux.do/t/topic/9999999/1'), false)
+})
+
+test('trackPins reports virtual scroll direction when offscreen DOM is unmounted by virtual list', () => {
+  const res = runProbeInMockWindow(
+    buildTrackPinsScript([
+      { id: 'v1', kind: 'element', selector: '#post_5', scrollX: 0, scrollY: 200, inModal: false },
+      { id: 'v2', kind: 'element', selector: '#post_99', scrollX: 0, scrollY: 3200, inModal: false },
+    ]),
+    { allElements: [], scrollY: 1200 },
+  )
+  assert.equal(res.v1.visible, false)
+  assert.equal(res.v1.offscreenDir, 'top')
+  assert.equal(res.v2.visible, false)
+  assert.equal(res.v2.offscreenDir, 'bottom')
+})
+
+test('trackPinLayouts scales tracked rect and clip accurately when webview zoom changes', async () => {
+  const mockFrame = {
+    isConnected: true,
+    getZoomFactor: () => 0.8,
+    getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    executeJavaScript: async (script) => {
+      if (script.includes('trackPinsIfChanged')) {
+        return {
+          ok: true,
+          value: {
+            changed: true,
+            rev: 5,
+            viewport: { width: 1000, height: 750 },
+            pins: {
+              p1: {
+                visible: true,
+                rect: { x: 100, y: 200, width: 300, height: 100 },
+                clip: { x: 0, y: 0, width: 1000, height: 750 },
+              },
+            },
+          },
+        }
+      }
+      return { ok: false }
+    },
+  }
+  const tracked = await trackPinLayouts(mockFrame, [{ id: 'p1', kind: 'region', rect: { x: 100, y: 200, width: 300, height: 100 } }], { force: true })
+  assert.equal(tracked.changed, true)
+  assert.deepEqual(tracked.pins.p1.rect, { x: 80, y: 160, width: 240, height: 80 })
+  assert.deepEqual(tracked.pins.p1.clip, { x: 0, y: 0, width: 800, height: 600 })
 })

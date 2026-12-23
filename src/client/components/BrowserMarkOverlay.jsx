@@ -7,6 +7,7 @@ import {
   applyLocalSettings,
   cacheRawSceneViewport,
   clearAllAnnotations,
+  clearLivePins,
   closeLightbox,
   computeSceneKey,
   deleteAnnotationItem,
@@ -18,6 +19,7 @@ import {
   sendAllToAgent,
   setComposerOpen,
   setDrawerOpen,
+  setLivePins,
   setMode,
   setQuickSettingsOpen,
   setStoreTranslator,
@@ -25,16 +27,19 @@ import {
   toggleCollapsed,
   togglePinsVisible,
   updateAnnotationComment,
-  updateItemRectsFromProbe,
   updateQuickSettings,
   useMarkStore,
 } from '../core/store.js'
 import { createFallbackTranslator } from '../core/uiLocale.js'
 import {
   getFrameMeta,
-  probeBatchElementRects,
+  isSamePageDocument,
+  normalizePageDocKey,
   probeElementAt,
+  scrollToPin,
   scrollWebviewBy,
+  stopPinWatch,
+  trackPinLayouts,
 } from '../core/webviewProbe.js'
 import { AnnotationsDrawer } from './AnnotationsDrawer.jsx'
 import { CommentPopover } from './CommentPopover.jsx'
@@ -130,7 +135,8 @@ function computeComposerPopoverStyle(anchorRect) {
  */
 export function BrowserMarkOverlay({ t = fallbackT } = {}) {
   const store = useMarkStore()
-  const [frameState, setFrameState] = useState({ frame: null, rect: null, url: '', modalBlocked: false })
+  const [frameState, setFrameState] = useState({ frame: null, rect: null, url: '', docKey: '', modalBlocked: false })
+  const [activeDocId, setActiveDocId] = useState('')
   const [hoverTarget, setHoverTarget] = useState(null)
   const [pickedTarget, setPickedTarget] = useState(null)
   const [editingPin, setEditingPin] = useState(null)
@@ -145,8 +151,11 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
   const popoverDirtyRef = useRef(false)
   const captureLayerRef = useRef(null)
   const frameRef = useRef(null)
+  const activeDocIdRef = useRef('')
   const commitSeqRef = useRef(0)
+  const wakePinTrackRef = useRef(null)
   frameRef.current = frameState.frame
+  activeDocIdRef.current = activeDocId
 
   useEffect(() => {
     setStoreTranslator(t)
@@ -162,6 +171,7 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
     let ro = null
     let observedFrame = null
     let observedParent = null
+    let navCleanup = null
     let rafId = 0
     let moDebounce = null
 
@@ -169,16 +179,24 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
       const active = findActiveBrowserFrame()
       const modalBlocked = active ? hasBlockingHostModal() : false
       if (!active) {
+        if (navCleanup) {
+          navCleanup()
+          navCleanup = null
+        }
         if (ro) {
           if (observedFrame) ro.unobserve(observedFrame)
           if (observedParent) ro.unobserve(observedParent)
           observedFrame = null
           observedParent = null
         }
-        setFrameState((prev) => (prev.frame === null ? prev : { frame: null, rect: null, url: '', modalBlocked: false }))
+        setFrameState((prev) => (prev.frame === null ? prev : { frame: null, rect: null, url: '', docKey: '', modalBlocked: false }))
         return
       }
       if (observedFrame !== active) {
+        if (navCleanup) {
+          navCleanup()
+          navCleanup = null
+        }
         if (ro) {
           if (observedFrame) ro.unobserve(observedFrame)
           if (observedParent) ro.unobserve(observedParent)
@@ -189,6 +207,19 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
           ro.observe(active)
           if (observedParent) ro.observe(observedParent)
         }
+        // 直接监听 Electron <webview> 原生导航事件，跨页与页内改 URL 零延迟同步，不再傻等轮询
+        if (typeof active.addEventListener === 'function') {
+          const onNav = () => {
+            scheduleSync()
+            wakePinTrackRef.current?.(600)
+          }
+          active.addEventListener('did-navigate', onNav)
+          active.addEventListener('did-navigate-in-page', onNav)
+          navCleanup = () => {
+            active.removeEventListener('did-navigate', onNav)
+            active.removeEventListener('did-navigate-in-page', onNav)
+          }
+        }
       }
       const r = active.getBoundingClientRect()
       const nextRect = {
@@ -198,16 +229,18 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
         height: Math.round(r.height),
       }
       const nextUrl = getFrameMeta(active).url
+      const nextDocKey = normalizePageDocKey(nextUrl)
       setFrameState((prev) => {
         if (
           prev.frame === active &&
           prev.url === nextUrl &&
+          prev.docKey === nextDocKey &&
           prev.modalBlocked === modalBlocked &&
           sameRect(prev.rect, nextRect)
         ) {
           return prev
         }
-        return { frame: active, rect: nextRect, url: nextUrl, modalBlocked }
+        return { frame: active, rect: nextRect, url: nextUrl, docKey: nextDocKey, modalBlocked }
       })
     }
 
@@ -247,6 +280,7 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
       cancelAnimationFrame(rafId)
       if (moDebounce) clearTimeout(moDebounce)
       clearInterval(poll)
+      if (navCleanup) navCleanup()
       mo.disconnect()
       if (ro) ro.disconnect()
       window.removeEventListener('resize', scheduleSync)
@@ -273,25 +307,129 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
     return () => window.removeEventListener('pointerdown', onOutsidePointer, true)
   }, [store.composerOpen, store.drawerOpen, store.quickSettingsOpen])
 
-  // 当存在选块批注且标记可见时，低频同步页面滚动后的元素坐标（仅同步当前页面的条目）
+  // 当存在待发批注且需要显示标记时，对选块与框选执行自适应高帧率实时追踪（含弹窗/局部滚动/缩放/裁剪）
   useEffect(() => {
     const frame = frameState.frame
-    const hasElementPins = store.items.some((i) => i.kind === 'element' && i.selector)
-    if (!frame || !store.pinsVisible || !hasElementPins || store.mode !== 'browse') return undefined
-    let alive = true
-    const refresh = async () => {
-      const current = getMarkState().items
-      const activeUrl = getFrameMeta(frame).url
-      const samePage = activeUrl ? current.filter((i) => !i.pageUrl || i.pageUrl === activeUrl) : current
-      const map = await probeBatchElementRects(frame, samePage)
-      if (alive && map) void updateItemRectsFromProbe(map)
+    const shouldTrack = Boolean(
+      frame &&
+      !frameState.modalBlocked &&
+      store.mode !== 'region' &&
+      (store.pinsVisible || store.highlightItemId) &&
+      store.items.length > 0,
+    )
+    if (!shouldTrack) {
+      wakePinTrackRef.current = null
+      clearLivePins()
+      if (frame) void stopPinWatch(frame)
+      return undefined
     }
-    const timer = setInterval(refresh, 1200)
+
+    let alive = true
+    let timerId = null
+    let rafId = 0
+    let lastRev = 0
+    let fastUntil = Date.now() + 500
+    let inFlight = false
+    let pendingForce = true
+
+    const cancelNext = () => {
+      if (timerId) {
+        clearTimeout(timerId)
+        timerId = null
+      }
+      if (rafId) {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+    }
+
+    const scheduleNext = (delayMs) => {
+      if (!alive) return
+      cancelNext()
+      if (delayMs <= 16) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0
+          void tick(false)
+        })
+      } else {
+        timerId = setTimeout(() => {
+          timerId = null
+          void tick(false)
+        }, delayMs)
+      }
+    }
+
+    const tick = async (forceNow = false) => {
+      if (!alive) return
+      if (forceNow) pendingForce = true
+      if (inFlight) return
+      inFlight = true
+      const force = pendingForce
+      pendingForce = false
+      try {
+        const current = getMarkState().items
+        const activeUrl = getFrameMeta(frame).url
+        const samePage = current.filter((i) => isSamePageDocument(i, activeDocIdRef.current, activeUrl))
+        if (samePage.length === 0) {
+          setLivePins({})
+          return
+        }
+        const hostRect = frame.getBoundingClientRect?.()
+        const hostViewport = hostRect && hostRect.width > 0 && hostRect.height > 0
+          ? { width: hostRect.width, height: hostRect.height }
+          : null
+        const res = await trackPinLayouts(frame, samePage, {
+          hostViewport,
+          lastRev,
+          force,
+          timeoutMs: 1200,
+        })
+        if (!alive) return
+        if (res) {
+          if (res.docId && res.docId !== activeDocIdRef.current) {
+            activeDocIdRef.current = res.docId
+            setActiveDocId(res.docId)
+          }
+          if (res.changed) {
+            lastRev = res.rev
+            fastUntil = Date.now() + 450
+            if (res.pins) setLivePins(res.pins)
+          } else if (res.rev) {
+            lastRev = res.rev
+          }
+        }
+      } finally {
+        inFlight = false
+        if (alive) {
+          if (pendingForce) {
+            scheduleNext(0)
+          } else {
+            // 滚动/布局变化期间以 60fps 紧贴跟随，静止 450ms 后退回 50ms 极轻整数版本号心跳（划回秒显）
+            scheduleNext(Date.now() < fastUntil ? 16 : 50)
+          }
+        }
+      }
+    }
+
+    wakePinTrackRef.current = (durationMs = 700) => {
+      fastUntil = Math.max(fastUntil, Date.now() + durationMs)
+      void tick(true)
+    }
+
+    void tick(true)
+
     return () => {
       alive = false
-      clearInterval(timer)
+      wakePinTrackRef.current = null
+      cancelNext()
+      void stopPinWatch(frame)
     }
-  }, [frameState.frame, store.pinsVisible, store.items.length, store.mode])
+  }, [frameState.frame, frameState.docKey, frameState.rect?.width, frameState.rect?.height, frameState.modalBlocked, store.pinsVisible, store.highlightItemId, store.items.length, store.mode])
+
+  // 批注条目列表变化（新增/删除）时立即强制刷新一次实时坐标
+  useEffect(() => {
+    wakePinTrackRef.current?.()
+  }, [store.snapshotId])
 
   // 当存在待发送批注时，低频同步宿主状态：一旦通过聊天消息自动附带或 /mark-send 消费，前端立即清空残留框与列表
   useEffect(() => {
@@ -310,13 +448,14 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
     }
   }, [store.items.length])
 
-  // 切换标签页或页面 URL 跳转时清理旧页面上的悬停与锁定态
+  // 切换标签页或真正跨页跳转时清理旧页面上的悬停与锁定态（同页滚楼层改 URL 不清空）
   useEffect(() => {
     commitSeqRef.current += 1
+    setActiveDocId('')
     setHoverTarget(null)
     setPickedTarget(null)
     setEditingPin(null)
-  }, [frameState.frame, frameState.url])
+  }, [frameState.frame, frameState.docKey])
 
   // 切换模式时清理临时拾取状态
   useEffect(() => {
@@ -473,7 +612,9 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
         acc.dy = 0
         acc.raf = 0
         if (frameRef.current) {
-          void scrollWebviewBy(frameRef.current, dx, dy, x, y)
+          void scrollWebviewBy(frameRef.current, dx, dy, x, y).then(() => {
+            wakePinTrackRef.current?.()
+          })
         }
       })
     }
@@ -548,6 +689,7 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
       applyLocalSettings(settings)
       const enrichedBase = {
         ...itemBase,
+        docId: meta.docId || activeDocIdRef.current || '',
         pageUrl: itemPageUrl,
         pageTitle: itemPageTitle,
         scrollX,
@@ -622,6 +764,7 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
         domSnippet: pickedTarget.domSnippet,
       },
       {
+        docId: pickedTarget.docId,
         pageUrl: pickedTarget.pageUrl,
         pageTitle: pickedTarget.pageTitle,
         scrollX: pickedTarget.scrollX,
@@ -646,8 +789,10 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
         modalLabel: regionPayload.modalLabel,
         rect: regionPayload.rect,
         includedElements: regionPayload.includedElements,
+        anchor: regionPayload.anchor || null,
       },
       {
+        docId: regionPayload.docId,
         pageUrl: regionPayload.pageUrl,
         pageTitle: regionPayload.pageTitle,
         scrollX: regionPayload.scrollX,
@@ -664,6 +809,25 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
   const activeReticle = pickedTarget || hoverTarget
   const currentUrl = frameState.url
   const composerPopoverStyle = computeComposerPopoverStyle(store.composerAnchorRect)
+
+  const samePageItems = store.items.filter((item) => isSamePageDocument(item, activeDocId, currentUrl))
+  const showOffscreenCompass = Boolean(store.pinsVisible && store.mode !== 'region' && samePageItems.length > 0)
+  const topOffscreen = showOffscreenCompass
+    ? samePageItems.filter((item) => store.livePins[item.id]?.visible === false && store.livePins[item.id]?.offscreenDir === 'top')
+    : []
+  const bottomOffscreen = showOffscreenCompass
+    ? samePageItems.filter((item) => store.livePins[item.id]?.visible === false && store.livePins[item.id]?.offscreenDir === 'bottom')
+    : []
+  const hasTopBanner = Boolean(store.toast || (store.mode === 'pick' && !pickedTarget))
+
+  const jumpToItem = (item) => {
+    if (frameRef.current) {
+      void scrollToPin(frameRef.current, item).then(() => {
+        wakePinTrackRef.current?.(1000)
+      })
+    }
+    flashHighlightItem(item.id, 2200)
+  }
 
   return (
     <>
@@ -685,42 +849,111 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
             </div>
           ) : null}
 
-          {/* 已添加批注的编号角标与轮廓框（仅展示属于当前网页 URL 的标记） */}
+          {/* 已添加批注的编号角标与轮廓框（按实时追踪坐标与弹窗/滚动容器裁剪区精确渲染） */}
           {store.mode !== 'region' && (store.pinsVisible || store.highlightItemId) ? (
             <div className="bm-pins-layer">
-              {store.items
-                .filter((item) => (store.pinsVisible || item.id === store.highlightItemId) && (!item.pageUrl || !currentUrl || item.pageUrl === currentUrl))
+              {samePageItems
+                .filter((item) => store.pinsVisible || item.id === store.highlightItemId)
                 .map((item) => {
-                  if (!item.rect) return null
+                  const tracked = Object.prototype.hasOwnProperty.call(store.livePins, item.id)
+                    ? store.livePins[item.id]
+                    : null
+                  // 追踪结果到达后严格服从可见性（滚出视野或弹窗关闭时立即隐藏）
+                  if (tracked && (!tracked.visible || !tracked.rect)) return null
+                  // 未完成首帧追踪前不盲画旧坐标，避免滚屏切换瞬间闪现错位残影
+                  if (!tracked) return null
+                  const rect = tracked.rect
+                  const clip = tracked.clip || (viewport ? { x: 0, y: 0, width: viewport.width, height: viewport.height } : null)
+                  if (!clip || clip.width < 2 || clip.height < 2) return null
+                  const relX = rect.x - clip.x
+                  const relY = rect.y - clip.y
+                  // 当框体边缘接近裁剪区顶部/左侧时，自动将编号角标内收至可见区，避免角标被切半
+                  const badgeLeft = Math.min(Math.max(2 - relX, -10), Math.max(2, rect.width - 24))
+                  const badgeTop = Math.min(Math.max(2 - relY, -10), Math.max(2, rect.height - 24))
                   const isFlashed = store.highlightItemId === item.id
                   const isEditing = editingPin?.id === item.id
                   return (
                     <div
                       key={item.id}
-                      className={`bm-pin-box is-${item.kind}${isFlashed ? ' is-flash' : ''}${isEditing ? ' is-active' : ''}`}
+                      className="bm-pin-clip"
                       style={{
-                        left: `${item.rect.x}px`,
-                        top: `${item.rect.y}px`,
-                        width: `${item.rect.width}px`,
-                        height: `${item.rect.height}px`,
+                        left: `${clip.x}px`,
+                        top: `${clip.y}px`,
+                        width: `${clip.width}px`,
+                        height: `${clip.height}px`,
                       }}
                     >
-                      <button
-                        type="button"
-                        className={`bm-pin-badge is-${item.kind}`}
-                        title={t('ui.pinTooltip', { index: item.index, text: item.comment || item.label || t('ui.pinEditDefault') })}
-                        onMouseDown={(e) => e.stopPropagation()}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          setEditingPin(item)
+                      <div
+                        className={`bm-pin-box is-${item.kind}${isFlashed ? ' is-flash' : ''}${isEditing ? ' is-active' : ''}`}
+                        style={{
+                          transform: `translate3d(${relX}px, ${relY}px, 0)`,
+                          width: `${rect.width}px`,
+                          height: `${rect.height}px`,
                         }}
                       >
-                        {item.index}
-                      </button>
+                        <button
+                          type="button"
+                          className={`bm-pin-badge is-${item.kind}`}
+                          style={{ left: `${badgeLeft}px`, top: `${badgeTop}px` }}
+                          title={t('ui.pinTooltip', { index: item.index, text: item.comment || item.label || t('ui.pinEditDefault') })}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setEditingPin(item)
+                          }}
+                        >
+                          {item.index}
+                        </button>
+                      </div>
                     </div>
                   )
                 })}
+            </div>
+          ) : null}
+
+          {/* 离屏边缘快捷回跳胶囊：滚出视口的同页标记轻提示，点击平滑滚回原位 */}
+          {topOffscreen.length > 0 ? (
+            <div className={`bm-compass-bar is-top${hasTopBanner ? ' is-shifted' : ''}`}>
+              {topOffscreen.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`bm-compass-chip is-${item.kind}`}
+                  title={t('ui.jumpToMark', { index: item.index, text: item.comment || item.label || '' })}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    jumpToItem(item)
+                  }}
+                >
+                  <span aria-hidden="true">↑</span>
+                  <span>#{item.index}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          {bottomOffscreen.length > 0 && !store.drawerOpen && !store.quickSettingsOpen ? (
+            <div className="bm-compass-bar is-bottom">
+              {bottomOffscreen.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`bm-compass-chip is-${item.kind}`}
+                  title={t('ui.jumpToMark', { index: item.index, text: item.comment || item.label || '' })}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    jumpToItem(item)
+                  }}
+                >
+                  <span aria-hidden="true">↓</span>
+                  <span>#{item.index}</span>
+                </button>
+              ))}
             </div>
           ) : null}
 
@@ -791,10 +1024,10 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
             </div>
           ) : null}
 
-          {/* 截图式可调大小框选层（按页面 URL 隔离选框草稿） */}
+          {/* 截图式可调大小框选层（按文档主路径隔离选框草稿） */}
           {store.mode === 'region' && viewport ? (
             <RegionBoxLayer
-              key={frameState.url || 'region'}
+              key={frameState.docKey || 'region'}
               t={t}
               frame={frameState.frame}
               viewport={viewport}
@@ -810,7 +1043,7 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
             <CommentPopover
               t={t}
               kind={editingPin.kind}
-              anchorRect={editingPin.rect}
+              anchorRect={store.livePins[editingPin.id]?.rect || editingPin.rect}
               viewport={viewport}
               title={`#${editingPin.index} ${editingPin.label || t('ui.markShort')}`}
               tooltip={editingPin.selector || `${editingPin.rect.width} × ${editingPin.rect.height} px`}
@@ -838,7 +1071,12 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
               onSelectItem={(item) => {
                 setDrawerOpen(false)
                 setMode('browse')
-                flashHighlightItem(item.id)
+                if (frameRef.current) {
+                  void scrollToPin(frameRef.current, item).then(() => {
+                    wakePinTrackRef.current?.(1000)
+                  })
+                }
+                flashHighlightItem(item.id, 2200)
               }}
               onPreviewImage={(src, alt) => openLightbox(src, alt)}
               onOpenQuickSettings={() => setQuickSettingsOpen(true)}
@@ -907,7 +1145,14 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
                     <button
                       type="button"
                       className="bm-drawer-main"
-                      onClick={() => flashHighlightItem(item.id)}
+                      onClick={() => {
+                        if (frameRef.current) {
+                          void scrollToPin(frameRef.current, item).then(() => {
+                            wakePinTrackRef.current?.(1000)
+                          })
+                        }
+                        flashHighlightItem(item.id, 2200)
+                      }}
                     >
                       <div className="bm-drawer-row-top">
                         <span className={`bm-num-dot is-${item.kind}`}>{item.index}</span>

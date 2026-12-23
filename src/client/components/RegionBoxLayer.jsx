@@ -211,6 +211,8 @@ export function RegionBoxLayer({
       inModal: Boolean(probeInfo?.inModal),
       modalLabel: probeInfo?.modalLabel || '',
       includedElements: includeDom ? (probeInfo?.includedElements || []) : [],
+      anchor: probeInfo?.anchor || null,
+      docId: probeInfo?.docId || '',
       pageUrl: probeInfo?.pageUrl || '',
       pageTitle: probeInfo?.pageTitle || '',
       scrollX: probeInfo?.scrollX || 0,

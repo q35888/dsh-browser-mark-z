@@ -204,6 +204,7 @@ export function buildSourceMeta(batch, form = 'snapshot', extraText = '') {
       inModal: item.inModal,
       modalLabel: item.modalLabel,
       rect: item.rect,
+      sceneKey: item.sceneKey || '',
       pageUrl: item.pageUrl || batch.pageUrl || '',
       pageTitle: item.pageTitle || batch.pageTitle || '',
       shot: item.shot?.filename || '',
