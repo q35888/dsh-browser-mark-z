@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { existsSync, readFileSync } from 'node:fs'
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { MAX_ANNOTATIONS, MAX_SHOT_BYTES } from '#shared/constants.js'
@@ -31,6 +32,18 @@ function clampRect(rect) {
 function cleanText(value, maxLen = 400) {
   if (typeof value !== 'string') return ''
   return value.replace(/\r\n?/g, '\n').trim().slice(0, maxLen)
+}
+
+function cleanNum(value) {
+  const n = Math.round(Number(value))
+  return Number.isFinite(n) ? n : 0
+}
+
+function defaultSceneKey(pageUrl = '', scrollX = 0, scrollY = 0, inModal = false, modalLabel = '') {
+  const sx = Math.round(cleanNum(scrollX) / 24)
+  const sy = Math.round(cleanNum(scrollY) / 24)
+  const modalPart = inModal ? `m:${cleanText(modalLabel, 40) || 'dialog'}` : 'p'
+  return `${cleanText(pageUrl, 400)}#${sx}:${sy}:${modalPart}`
 }
 
 function sanitizeIncludedElements(list) {
@@ -68,12 +81,140 @@ function sanitizeStyles(styles) {
   return out
 }
 
+function collectBatchShotNames(batch) {
+  const names = []
+  if (!batch) return names
+  if (batch.overviewShot?.filename) names.push(batch.overviewShot.filename)
+  for (const entry of batch.overviewShots || []) {
+    if (entry?.shot?.filename) names.push(entry.shot.filename)
+  }
+  for (const item of batch.items || []) {
+    if (item.shot?.filename) names.push(item.shot.filename)
+  }
+  return names
+}
+
 export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
   const rootDir = resolveDataDir(dataDir)
   const shotsDir = path.join(rootDir, 'shots')
+  const pendingFile = path.join(rootDir, 'pending.json')
   const pendingBySession = new Map()
   let globalPending = null
   let lastSessionId = ''
+  let persistChain = Promise.resolve()
+  let cleanupChain = Promise.resolve()
+
+  function resolveSafeShotPath(filename) {
+    if (typeof filename !== 'string' || !SAFE_SHOT_NAME.test(filename)) return null
+    const resolved = path.resolve(shotsDir, filename)
+    if (!resolved.startsWith(path.resolve(shotsDir) + path.sep)) return null
+    return resolved
+  }
+
+  function restoreShotRef(raw) {
+    if (!raw || typeof raw !== 'object' || typeof raw.filename !== 'string') return null
+    const fullPath = resolveSafeShotPath(raw.filename)
+    if (!fullPath || !existsSync(fullPath)) return null
+    const ext = path.extname(raw.filename).toLowerCase()
+    const mediaType = raw.mediaType || (ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg')
+    return {
+      filename: raw.filename,
+      fullPath,
+      mediaType,
+      bytes: Number(raw.bytes) || 0,
+    }
+  }
+
+  function restorePersistedBatch(raw) {
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.items) || raw.items.length === 0) return null
+    const items = raw.items.slice(0, MAX_ANNOTATIONS).map((item, idx) => ({
+      ...item,
+      index: idx + 1,
+      pageUrl: cleanText(item.pageUrl || raw.pageUrl, 1000),
+      pageTitle: cleanText(item.pageTitle || raw.pageTitle, 240),
+      scrollX: cleanNum(item.scrollX),
+      scrollY: cleanNum(item.scrollY),
+      sceneKey: cleanText(item.sceneKey, 500) || defaultSceneKey(item.pageUrl || raw.pageUrl, item.scrollX, item.scrollY, item.inModal, item.modalLabel),
+      shot: restoreShotRef(item.shot),
+    }))
+    const overviewShots = []
+    if (Array.isArray(raw.overviewShots)) {
+      for (const entry of raw.overviewShots) {
+        const shot = restoreShotRef(entry?.shot)
+        if (!shot) continue
+        overviewShots.push({
+          sceneKey: cleanText(entry.sceneKey, 500),
+          pageUrl: cleanText(entry.pageUrl, 1000),
+          pageTitle: cleanText(entry.pageTitle, 240),
+          shot,
+        })
+      }
+    }
+    const overviewShot = restoreShotRef(raw.overviewShot) || overviewShots[overviewShots.length - 1]?.shot || null
+    return {
+      ...raw,
+      snapshotId: cleanText(raw.snapshotId, 80) || randomUUID(),
+      overviewShot,
+      overviewShots,
+      items,
+    }
+  }
+
+  // 启动时恢复上次未发送的批注草稿，避免重启 DSH 后丢失
+  try {
+    if (existsSync(pendingFile)) {
+      const parsed = JSON.parse(readFileSync(pendingFile, 'utf8'))
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.lastSessionId === 'string') lastSessionId = parsed.lastSessionId
+        if (parsed.sessions && typeof parsed.sessions === 'object') {
+          for (const [sid, rawBatch] of Object.entries(parsed.sessions)) {
+            const restored = restorePersistedBatch(rawBatch)
+            if (restored) pendingBySession.set(sid, restored)
+          }
+        }
+        if (parsed.globalPending) {
+          globalPending = restorePersistedBatch(parsed.globalPending)
+        }
+      }
+    }
+  } catch {
+    // 损坏的历史草稿文件不影响启动
+  }
+
+  function serializePendingSnapshot() {
+    const sessions = {}
+    for (const [sid, batch] of pendingBySession.entries()) {
+      sessions[sid] = batch
+    }
+    return JSON.stringify({
+      version: 1,
+      lastSessionId,
+      globalPending,
+      sessions,
+    })
+  }
+
+  function schedulePersist() {
+    const payload = serializePendingSnapshot()
+    const isEmpty = pendingBySession.size === 0 && !globalPending
+    persistChain = persistChain
+      .then(async () => {
+        if (isEmpty) {
+          await unlink(pendingFile).catch(() => {})
+          return
+        }
+        await mkdir(rootDir, { recursive: true })
+        const tmpFile = `${pendingFile}.${randomUUID().slice(0, 8)}.tmp`
+        await writeFile(tmpFile, payload, 'utf8')
+        await rename(tmpFile, pendingFile)
+      })
+      .catch(() => {})
+    return persistChain
+  }
+
+  async function flushPersist() {
+    await persistChain
+  }
 
   async function ensureShotsDir() {
     await mkdir(shotsDir, { recursive: true })
@@ -96,13 +237,6 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
     return { filename, fullPath, mediaType, bytes: buf.length }
   }
 
-  function resolveSafeShotPath(filename) {
-    if (typeof filename !== 'string' || !SAFE_SHOT_NAME.test(filename)) return null
-    const resolved = path.resolve(shotsDir, filename)
-    if (!resolved.startsWith(path.resolve(shotsDir) + path.sep)) return null
-    return resolved
-  }
-
   async function readShot(filename) {
     const fullPath = resolveSafeShotPath(filename)
     if (!fullPath) return null
@@ -116,13 +250,45 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
     }
   }
 
+  function collectActiveShotNames() {
+    const active = new Set()
+    const record = (batch) => {
+      if (!batch) return
+      for (const name of collectBatchShotNames(batch)) active.add(name)
+    }
+    for (const batch of pendingBySession.values()) record(batch)
+    record(globalPending)
+    return active
+  }
+
+  function unlinkUnreferencedShots(candidateNames) {
+    if (!candidateNames || candidateNames.length === 0) return Promise.resolve()
+    const unique = [...new Set(candidateNames)]
+    cleanupChain = cleanupChain
+      .then(async () => {
+        const active = collectActiveShotNames()
+        await Promise.all(
+          unique.map((name) => {
+            if (!name || active.has(name)) return Promise.resolve()
+            const fullPath = resolveSafeShotPath(name)
+            if (!fullPath) return Promise.resolve()
+            return unlink(fullPath).catch(() => {})
+          }),
+        )
+      })
+      .catch(() => {})
+    return cleanupChain
+  }
+
   async function pruneOldShots(maxFiles = 160, maxAgeMs = 24 * 60 * 60 * 1000) {
     try {
+      const activeNames = collectActiveShotNames()
       const names = await readdir(shotsDir)
       const now = Date.now()
       const entries = []
       for (const name of names) {
         if (!SAFE_SHOT_NAME.test(name)) continue
+        if (activeNames.has(name)) continue
         const fullPath = path.join(shotsDir, name)
         try {
           const st = await stat(fullPath)
@@ -139,21 +305,8 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
     }
   }
 
-  function collectActiveShotNames() {
-    const active = new Set()
-    const record = (batch) => {
-      if (!batch) return
-      if (batch.overviewShot?.filename) active.add(batch.overviewShot.filename)
-      for (const item of batch.items || []) {
-        if (item.shot?.filename) active.add(item.shot.filename)
-      }
-    }
-    for (const batch of pendingBySession.values()) record(batch)
-    record(globalPending)
-    return active
-  }
-
   async function getStorageStats() {
+    await cleanupChain
     const activeNames = collectActiveShotNames()
     let shotFiles = 0
     let shotBytes = 0
@@ -197,6 +350,7 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
   }
 
   async function clearShots({ mode = 'orphan' } = {}) {
+    await cleanupChain
     const all = mode === 'all'
     const activeNames = all ? new Set() : collectActiveShotNames()
     let removedFiles = 0
@@ -224,12 +378,14 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
         ...batch,
         snapshotId: randomUUID(),
         overviewShot: null,
+        overviewShots: [],
         items: batch.items.map((item) => ({ ...item, shot: null })),
       })
       for (const [key, batch] of pendingBySession.entries()) {
         pendingBySession.set(key, stripShots(batch))
       }
       if (globalPending) globalPending = stripShots(globalPending)
+      await schedulePersist()
     }
     return { removedFiles, removedBytes }
   }
@@ -247,6 +403,7 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
     if (!sessionId || !globalPending || pendingBySession.has(sessionId)) return
     pendingBySession.set(sessionId, globalPending)
     globalPending = null
+    void schedulePersist()
   }
 
   function findPending(sessionId = '') {
@@ -266,10 +423,14 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
     const batch = findPending(sessionId)
     if (!batch) return null
     const scope = getScope()
+    const allowOverview = scope === 'both' || scope === 'overview'
+    const allowDetail = scope === 'both' || scope === 'detail'
     return {
-      ...batch, scope,
-      overviewShot: scope === 'both' || scope === 'overview' ? batch.overviewShot : null,
-      items: scope === 'both' || scope === 'detail' ? batch.items : batch.items.map(item => ({ ...item, shot: null })),
+      ...batch,
+      scope,
+      overviewShot: allowOverview ? batch.overviewShot : null,
+      overviewShots: allowOverview ? (batch.overviewShots || []) : [],
+      items: allowDetail ? batch.items : batch.items.map((item) => ({ ...item, shot: null })),
     }
   }
 
@@ -286,6 +447,12 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
       pageTitle: batch.pageTitle,
       viewport: batch.viewport,
       overviewShot: batch.overviewShot ? batch.overviewShot.filename : '',
+      overviewShots: (batch.overviewShots || []).map((entry) => ({
+        sceneKey: entry.sceneKey,
+        pageUrl: entry.pageUrl,
+        pageTitle: entry.pageTitle,
+        shot: entry.shot ? entry.shot.filename : '',
+      })),
       updatedAt: batch.updatedAt,
       items: batch.items.map((item) => ({
         id: item.id,
@@ -305,6 +472,11 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
         styles: item.styles,
         domSnippet: item.domSnippet,
         includedElements: item.includedElements,
+        pageUrl: item.pageUrl || batch.pageUrl,
+        pageTitle: item.pageTitle || batch.pageTitle,
+        scrollX: cleanNum(item.scrollX),
+        scrollY: cleanNum(item.scrollY),
+        sceneKey: item.sceneKey || '',
         shot: item.shot ? item.shot.filename : '',
         createdAt: item.createdAt,
       })),
@@ -319,23 +491,33 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
       return null
     }
 
-    const existing = getPending(key)
+    const existingRaw = findPending(key)
+    const prevShotNames = collectBatchShotNames(existingRaw)
     const scope = getScope()
     const allowOverview = scope === 'both' || scope === 'overview'
     const allowDetail = scope === 'both' || scope === 'detail'
     const existingShotById = new Map()
-    if (existing) {
-      for (const oldItem of existing.items) {
+    const existingOverviewByScene = new Map()
+    if (existingRaw) {
+      for (const oldItem of existingRaw.items || []) {
         if (oldItem.shot) existingShotById.set(oldItem.id, oldItem.shot)
+      }
+      for (const entry of existingRaw.overviewShots || []) {
+        if (entry?.sceneKey && entry.shot) existingOverviewByScene.set(entry.sceneKey, entry)
+      }
+      if (existingRaw.overviewShot && existingOverviewByScene.size === 0) {
+        const fallbackKey = existingRaw.items?.[existingRaw.items.length - 1]?.sceneKey || defaultSceneKey(existingRaw.pageUrl)
+        existingOverviewByScene.set(fallbackKey, {
+          sceneKey: fallbackKey,
+          pageUrl: existingRaw.pageUrl,
+          pageTitle: existingRaw.pageTitle,
+          shot: existingRaw.overviewShot,
+        })
       }
     }
 
-    let overviewShot = null
-    if (allowOverview && typeof payload.overviewDataUrl === 'string' && payload.overviewDataUrl.startsWith('data:image/')) {
-      overviewShot = await saveDataUrlShot(payload.overviewDataUrl, 'overview')
-    } else if (allowOverview && existing?.overviewShot && payload.overviewShot === existing.overviewShot.filename) {
-      overviewShot = existing.overviewShot
-    }
+    const batchPageUrl = cleanText(payload?.pageUrl, 1000)
+    const batchPageTitle = cleanText(payload?.pageTitle, 240)
 
     const items = []
     for (let i = 0; i < rawItems.length; i += 1) {
@@ -343,11 +525,19 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
       if (!raw || typeof raw !== 'object') continue
       const id = cleanText(raw.id, 64) || randomUUID().slice(0, 12)
       const kind = raw.kind === 'region' ? 'region' : 'element'
+      const itemPageUrl = cleanText(raw.pageUrl || batchPageUrl, 1000)
+      const itemPageTitle = cleanText(raw.pageTitle || batchPageTitle, 240)
+      const scrollX = cleanNum(raw.scrollX)
+      const scrollY = cleanNum(raw.scrollY)
+      const inModal = Boolean(raw.inModal)
+      const modalLabel = cleanText(raw.modalLabel, 80)
+      const sceneKey = cleanText(raw.sceneKey, 500) || defaultSceneKey(itemPageUrl, scrollX, scrollY, inModal, modalLabel)
 
       let shot = null
+      const rawShotName = typeof raw.shot === 'string' ? raw.shot : raw.shot?.filename || ''
       if (allowDetail && typeof raw.shotDataUrl === 'string' && raw.shotDataUrl.startsWith('data:image/')) {
         shot = await saveDataUrlShot(raw.shotDataUrl, kind === 'region' ? 'region' : 'el')
-      } else if (allowDetail && existingShotById.has(id) && raw.shot === existingShotById.get(id).filename) {
+      } else if (allowDetail && existingShotById.has(id) && (!rawShotName || rawShotName === existingShotById.get(id).filename)) {
         shot = existingShotById.get(id)
       }
 
@@ -363,12 +553,17 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
         componentName: cleanText(raw.componentName, 80),
         role: cleanText(raw.role, 40),
         ariaLabel: cleanText(raw.ariaLabel, 120),
-        inModal: Boolean(raw.inModal),
-        modalLabel: cleanText(raw.modalLabel, 80),
+        inModal,
+        modalLabel,
         rect: clampRect(raw.rect),
         styles: sanitizeStyles(raw.styles),
         domSnippet: cleanText(raw.domSnippet, 480),
         includedElements: sanitizeIncludedElements(raw.includedElements),
+        pageUrl: itemPageUrl,
+        pageTitle: itemPageTitle,
+        scrollX,
+        scrollY,
+        sceneKey,
         shot,
         createdAt: Number(raw.createdAt) || Date.now(),
       })
@@ -379,18 +574,79 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
       return null
     }
 
+    // 保留仍存在批注的场景总览，并写入本次新增或重绘的场景总览
+    const activeSceneKeys = new Set(items.map((item) => item.sceneKey))
+    const nextOverviewByScene = new Map()
+    if (allowOverview) {
+      for (const [sKey, entry] of existingOverviewByScene.entries()) {
+        if (activeSceneKeys.has(sKey)) nextOverviewByScene.set(sKey, entry)
+      }
+      // 批量更新多个场景的重绘总览（如删除条目后重排编号）
+      if (Array.isArray(payload?.overviewUpdates)) {
+        for (const upd of payload.overviewUpdates) {
+          if (!upd?.sceneKey || !activeSceneKeys.has(upd.sceneKey)) continue
+          if (typeof upd.dataUrl === 'string' && upd.dataUrl.startsWith('data:image/')) {
+            const saved = await saveDataUrlShot(upd.dataUrl, 'overview')
+            if (saved) {
+              nextOverviewByScene.set(upd.sceneKey, {
+                sceneKey: upd.sceneKey,
+                pageUrl: cleanText(upd.pageUrl || batchPageUrl, 1000),
+                pageTitle: cleanText(upd.pageTitle || batchPageTitle, 240),
+                shot: saved,
+              })
+            }
+          }
+        }
+      }
+      const targetSceneKey = cleanText(payload?.overviewSceneKey, 500) || items[items.length - 1].sceneKey
+      if (typeof payload?.overviewDataUrl === 'string' && payload.overviewDataUrl.startsWith('data:image/')) {
+        const saved = await saveDataUrlShot(payload.overviewDataUrl, 'overview')
+        if (saved) {
+          nextOverviewByScene.set(targetSceneKey, {
+            sceneKey: targetSceneKey,
+            pageUrl: batchPageUrl || items[items.length - 1].pageUrl,
+            pageTitle: batchPageTitle || items[items.length - 1].pageTitle,
+            shot: saved,
+          })
+        }
+      } else if (
+        existingRaw?.overviewShot &&
+        payload?.overviewShot === existingRaw.overviewShot.filename &&
+        !nextOverviewByScene.has(targetSceneKey)
+      ) {
+        nextOverviewByScene.set(targetSceneKey, {
+          sceneKey: targetSceneKey,
+          pageUrl: batchPageUrl || existingRaw.pageUrl,
+          pageTitle: batchPageTitle || existingRaw.pageTitle,
+          shot: existingRaw.overviewShot,
+        })
+      }
+    }
+
+    // 按条目首次出现顺序排列各场景总览图，保证编号与总览顺序一致
+    const overviewShots = []
+    const seenScenes = new Set()
+    for (const item of items) {
+      if (seenScenes.has(item.sceneKey)) continue
+      seenScenes.add(item.sceneKey)
+      const entry = nextOverviewByScene.get(item.sceneKey)
+      if (entry) overviewShots.push(entry)
+    }
+    const overviewShot = overviewShots.length > 0 ? overviewShots[overviewShots.length - 1].shot : null
+
     const vpW = Math.round(Number(payload?.viewport?.width ?? payload?.viewport?.w))
     const vpH = Math.round(Number(payload?.viewport?.height ?? payload?.viewport?.h))
 
     const batch = {
       snapshotId: randomUUID(),
       sessionId: key,
-      pageUrl: cleanText(payload?.pageUrl, 1000),
-      pageTitle: cleanText(payload?.pageTitle, 240),
+      pageUrl: batchPageUrl || items[items.length - 1].pageUrl,
+      pageTitle: batchPageTitle || items[items.length - 1].pageTitle,
       viewport: Number.isFinite(vpW) && Number.isFinite(vpH) && vpW > 0 && vpH > 0
         ? { width: vpW, height: vpH }
-        : null,
+        : existingRaw?.viewport || null,
       overviewShot,
+      overviewShots,
       items,
       updatedAt: Date.now(),
     }
@@ -402,14 +658,21 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
       globalPending = batch
     }
 
+    await schedulePersist()
+    await unlinkUnreferencedShots(prevShotNames)
     void pruneOldShots()
     return getPending(key)
   }
 
   function removeItem(sessionId, itemId) {
     const key = resolveSessionKey(sessionId)
-    const batch = getPending(key)
+    const batch = findPending(key)
     if (!batch) return null
+    const removedIdx = batch.items.findIndex((item) => item.id === itemId)
+    if (removedIdx === -1) return getPending(key)
+    const removedItem = batch.items[removedIdx]
+    const prevShotNames = collectBatchShotNames(batch)
+
     const nextItems = batch.items
       .filter((item) => item.id !== itemId)
       .map((item, idx) => ({ ...item, index: idx + 1 }))
@@ -417,43 +680,76 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
       clearPending(key)
       return null
     }
+
+    // 仅使被删条目所在场景及后续编号发生变化的场景总览失效；前面未变编号的场景总览保持有效
+    const shiftedScenes = new Set([removedItem.sceneKey])
+    for (let i = removedIdx; i < nextItems.length; i += 1) {
+      shiftedScenes.add(nextItems[i].sceneKey)
+    }
+    const remainingScenes = new Set(nextItems.map((item) => item.sceneKey))
+    const nextOverviewShots = (batch.overviewShots || []).filter(
+      (entry) => remainingScenes.has(entry.sceneKey) && !shiftedScenes.has(entry.sceneKey),
+    )
+    const nextOverviewShot = nextOverviewShots.length > 0 ? nextOverviewShots[nextOverviewShots.length - 1].shot : null
+
     const updated = {
       ...batch,
       snapshotId: randomUUID(),
-      // 删除后编号重排，旧总览会指向错误位置。
-      overviewShot: null,
+      overviewShot: nextOverviewShot,
+      overviewShots: nextOverviewShots,
       items: nextItems,
       updatedAt: Date.now(),
     }
     if (key) pendingBySession.set(key, updated)
     else if (lastSessionId && pendingBySession.has(lastSessionId)) pendingBySession.set(lastSessionId, updated)
     else globalPending = updated
-    return updated
+
+    void schedulePersist()
+    void unlinkUnreferencedShots(prevShotNames)
+    return getPending(key)
   }
 
   function clearPending(sessionId = '') {
     const key = resolveSessionKey(sessionId)
+    const prevNames = []
     if (key) {
+      prevNames.push(...collectBatchShotNames(pendingBySession.get(key)))
       pendingBySession.delete(key)
     } else if (lastSessionId && pendingBySession.has(lastSessionId)) {
+      prevNames.push(...collectBatchShotNames(pendingBySession.get(lastSessionId)))
       pendingBySession.delete(lastSessionId)
     }
-    if (!key) globalPending = null
+    if (!key) {
+      prevNames.push(...collectBatchShotNames(globalPending))
+      globalPending = null
+    }
+    void schedulePersist()
+    void unlinkUnreferencedShots(prevNames)
   }
 
-  function commitPending(sessionId = '', expectedSnapshotId = '') {
+  function commitPending(sessionId = '', expectedSnapshotId = '', options = {}) {
     const key = resolveSessionKey(sessionId)
     const targetKey = key || (lastSessionId && pendingBySession.has(lastSessionId) ? lastSessionId : '')
+    let committed = null
     if (targetKey) {
       const current = pendingBySession.get(targetKey)
       if (!current) return false
       if (expectedSnapshotId && current.snapshotId !== expectedSnapshotId) return false
+      committed = current
       pendingBySession.delete(targetKey)
-      return true
+    } else {
+      if (!globalPending) return false
+      if (expectedSnapshotId && globalPending.snapshotId !== expectedSnapshotId) return false
+      committed = globalPending
+      globalPending = null
     }
-    if (!globalPending) return false
-    if (expectedSnapshotId && globalPending.snapshotId !== expectedSnapshotId) return false
-    globalPending = null
+    void schedulePersist()
+    // 已写入 DSH 持久附件库的临时截图自动回收，避免闲置缓存堆积
+    if (Array.isArray(options?.cleanupShots) && options.cleanupShots.length > 0) {
+      void unlinkUnreferencedShots(options.cleanupShots)
+    } else if (options?.cleanupAllCommitted && committed) {
+      void unlinkUnreferencedShots(collectBatchShotNames(committed))
+    }
     return true
   }
 
@@ -467,6 +763,7 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
   return {
     rootDir,
     shotsDir,
+    pendingFile,
     getPending,
     isCurrent,
     savePending,
@@ -479,5 +776,6 @@ export function createMarkStore({ dataDir, getScope = () => 'both' } = {}) {
     getStorageStats,
     clearShots,
     toClientSummary,
+    flushPersist,
   }
 }

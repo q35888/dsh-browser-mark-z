@@ -179,3 +179,16 @@ test('styles stay theme-driven, focusable, responsive, and reduced-motion aware'
   assert.match(css, /\.bm-settings__switch:focus-visible/)
   assert.doesNotMatch(component, /localStorage|sessionStorage|fetch\(|XMLHttpRequest|require\(/)
 })
+
+test('uiLocale dictionary is bilingual and complete across zh and en', async () => {
+  const { uiLocale } = await import(path.join(ROOT, 'src/client/core/uiLocale.js'))
+  assert.deepEqual(Object.keys(uiLocale), ['zh', 'en'])
+  const zhKeys = Object.keys(uiLocale.zh).sort()
+  assert.deepEqual(Object.keys(uiLocale.en).sort(), zhKeys)
+  for (const lang of ['zh', 'en']) {
+    for (const [k, v] of Object.entries(uiLocale[lang])) {
+      assert.equal(typeof v, 'string', `${lang}.${k}`)
+      assert.ok(v.trim().length > 0, `${lang}.${k} must not be empty`)
+    }
+  }
+})

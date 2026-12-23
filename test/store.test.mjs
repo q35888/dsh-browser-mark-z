@@ -71,3 +71,81 @@ test('store saves element + region annotations, persists shots, and isolates ses
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('store preserves multi-scene overviews, per-item URLs, auto-cleans replaced shots, and persists pending across restart', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'dsh-browser-mark-persist-'))
+  try {
+    const store1 = createMarkStore({ dataDir: dir })
+
+    // 场景 1（页面 A，scrollY=0）
+    const first = await store1.savePending('sess-p', {
+      pageUrl: 'http://127.0.0.1:5173/page-a',
+      pageTitle: '页面 A',
+      viewport: { width: 800, height: 600 },
+      overviewDataUrl: TINY_PNG_DATA_URL,
+      overviewSceneKey: 'page-a#0',
+      items: [
+        {
+          id: 'i1',
+          kind: 'element',
+          comment: '页面 A 顶部标题',
+          pageUrl: 'http://127.0.0.1:5173/page-a',
+          pageTitle: '页面 A',
+          scrollY: 0,
+          sceneKey: 'page-a#0',
+          rect: { x: 10, y: 10, width: 100, height: 30 },
+          shotDataUrl: TINY_PNG_DATA_URL,
+        },
+      ],
+    })
+    assert.equal(first.overviewShots.length, 1)
+
+    // 场景 2（页面 B，scrollY=500）——应同时保留两个场景的总览图与各自页面 URL
+    const second = await store1.savePending('sess-p', {
+      pageUrl: 'http://127.0.0.1:5173/page-b',
+      pageTitle: '页面 B',
+      viewport: { width: 800, height: 600 },
+      overviewDataUrl: TINY_PNG_DATA_URL,
+      overviewSceneKey: 'page-b#500',
+      items: [
+        first.items[0],
+        {
+          id: 'i2',
+          kind: 'element',
+          comment: '页面 B 底部按钮',
+          pageUrl: 'http://127.0.0.1:5173/page-b',
+          pageTitle: '页面 B',
+          scrollY: 500,
+          sceneKey: 'page-b#500',
+          rect: { x: 20, y: 400, width: 120, height: 40 },
+          shotDataUrl: TINY_PNG_DATA_URL,
+        },
+      ],
+    })
+    assert.equal(second.overviewShots.length, 2)
+    assert.equal(second.items[0].pageUrl, 'http://127.0.0.1:5173/page-a')
+    assert.equal(second.items[1].pageUrl, 'http://127.0.0.1:5173/page-b')
+
+    await store1.flushPersist()
+
+    // 模拟宿主重启：新建 store 实例，应自动恢复待发草稿与两张场景总览
+    const store2 = createMarkStore({ dataDir: dir })
+    const restored = store2.getPending('sess-p')
+    assert.ok(restored)
+    assert.equal(restored.items.length, 2)
+    assert.equal(restored.overviewShots.length, 2)
+    assert.equal(restored.items[0].pageUrl, 'http://127.0.0.1:5173/page-a')
+    assert.equal(restored.items[1].pageUrl, 'http://127.0.0.1:5173/page-b')
+
+    // 删除场景 2 的条目，场景 1 的总览应保持有效，且已删条目的临时截图自动清理
+    const afterRemove = store2.removeItem('sess-p', 'i2')
+    assert.equal(afterRemove.items.length, 1)
+    assert.equal(afterRemove.overviewShots.length, 1)
+    assert.equal(afterRemove.overviewShots[0].sceneKey, 'page-a#0')
+    const stats = await store2.getStorageStats()
+    assert.equal(stats.orphanFiles, 0)
+    assert.equal(stats.shotFiles, 2)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

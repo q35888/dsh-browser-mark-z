@@ -1,10 +1,12 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createFallbackTranslator, getSubmitShortcutLabel } from '../core/uiLocale.js'
 import { IconChevronDown, IconChevronUp, IconClose } from './Icons.jsx'
 
 const POPOVER_MAX_W = 312
 const DEFAULT_H = 196
 const MARGIN = 12
 const HANDLE_GAP = 16
+const fallbackT = createFallbackTranslator('zh')
 
 /**
  * 实测浮窗尺寸后按「下 -> 上 -> 右 -> 左 -> 底部避让」顺序停靠，确保绝不遮挡选框边角手柄。
@@ -50,9 +52,10 @@ function computePopoverPos(anchorRect, viewport, measuredH, reserveBottomPx = 0)
 }
 
 /**
- * 选块评论与框选区域评论共用的轻量浮窗（位于 DSH 宿主层，支持受控草稿与实测尺寸防遮挡）。
+ * 选块评论与框选区域评论共用的轻量浮窗（位于 DSH 宿主层，支持受控草稿、快捷键提示与实测尺寸防遮挡）。
  */
 export function CommentPopover({
+  t = fallbackT,
   kind = 'element',
   anchorRect,
   viewport,
@@ -68,8 +71,9 @@ export function CommentPopover({
   onToggleIncludeDom,
   value,
   onChangeValue,
+  onDirtyChange,
   initialComment = '',
-  submitLabel = '添加批注',
+  submitLabel,
   reserveBottomPx = 0,
   onRedraw,
   onCancel,
@@ -83,8 +87,16 @@ export function CommentPopover({
   const [confirmDiscard, setConfirmDiscard] = useState(false)
   const popoverRef = useRef(null)
   const textareaRef = useRef(null)
+  const shortcutLabel = useMemo(() => getSubmitShortcutLabel(), [])
 
   const comment = isControlled ? value : innerComment
+  const dirty = comment.trim() !== '' && comment.trim() !== initialComment.trim()
+
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+    return () => onDirtyChange?.(false)
+  }, [dirty, onDirtyChange])
+
   const updateComment = (next) => {
     setConfirmDiscard(false)
     if (isControlled) onChangeValue(next)
@@ -143,7 +155,6 @@ export function CommentPopover({
       onCancel()
       return
     }
-    const dirty = comment.trim() !== '' && comment.trim() !== initialComment.trim()
     if (dirty && !confirmDiscard) {
       setConfirmDiscard(true)
       return
@@ -163,6 +174,8 @@ export function CommentPopover({
     }
   }
 
+  const resolvedSubmitLabel = submitLabel || t('ui.addMark')
+
   return (
     <div
       ref={popoverRef}
@@ -174,10 +187,10 @@ export function CommentPopover({
     >
       <div className="bm-popover-head">
         <div className="bm-popover-meta">
-          <span className={`bm-kind-tag is-${kind}`}>{kind === 'region' ? '框选' : '选块'}</span>
+          <span className={`bm-kind-tag is-${kind}`}>{t(kind === 'region' ? 'ui.region' : 'ui.pick')}</span>
           {inModal ? (
-            <span className="bm-modal-tag" title={modalLabel || '弹窗内'}>
-              弹窗
+            <span className="bm-modal-tag" title={modalLabel || t('ui.inModal')}>
+              {t('ui.modalBadge')}
             </span>
           ) : null}
           <span className="bm-popover-title" title={tooltip || title}>
@@ -186,11 +199,11 @@ export function CommentPopover({
         </div>
         <div className="bm-popover-tools">
           {kind === 'element' && typeof onStepAncestor === 'function' ? (
-            <div className="bm-step-group" role="group" aria-label="调整父子层级">
+            <div className="bm-step-group" role="group" aria-label={t('ui.stepGroupAria')}>
               <button
                 type="button"
                 className="bm-icon-btn sm"
-                title="扩大到父级 (↑)"
+                title={t('ui.stepUp')}
                 disabled={ancestorDepth >= maxAncestorDepth}
                 onClick={() => onStepAncestor(1)}
               >
@@ -199,7 +212,7 @@ export function CommentPopover({
               <button
                 type="button"
                 className="bm-icon-btn sm"
-                title="缩小到子级 (↓)"
+                title={t('ui.stepDown')}
                 disabled={ancestorDepth <= 0}
                 onClick={() => onStepAncestor(-1)}
               >
@@ -207,7 +220,7 @@ export function CommentPopover({
               </button>
             </div>
           ) : null}
-          <button type="button" className="bm-icon-btn sm" title="关闭 (Esc)" onClick={requestCancel}>
+          <button type="button" className="bm-icon-btn sm" title={t('ui.closeEsc')} onClick={requestCancel}>
             <IconClose />
           </button>
         </div>
@@ -217,7 +230,7 @@ export function CommentPopover({
         ref={textareaRef}
         className="bm-textarea"
         rows={3}
-        placeholder="写下你的批注…"
+        placeholder={t('ui.commentPlaceholder', { shortcut: shortcutLabel })}
         value={comment}
         onChange={(e) => updateComment(e.target.value)}
         onKeyDown={handleKeyDown}
@@ -231,8 +244,8 @@ export function CommentPopover({
             onChange={(e) => onToggleIncludeDom?.(e.target.checked)}
           />
           <span>
-            附带框内元素
-            {includedElementsCount > 0 ? ` · ${includedElementsCount} 处` : ''}
+            {t('ui.includeDom')}
+            {includedElementsCount > 0 ? t('ui.includeDomCount', { count: includedElementsCount }) : ''}
           </span>
         </label>
       ) : null}
@@ -241,17 +254,18 @@ export function CommentPopover({
         <div className="bm-popover-foot-left">
           {onRedraw ? (
             <button type="button" className="bm-btn ghost sm" onClick={onRedraw} disabled={busy}>
-              重画
+              {t('ui.redraw')}
             </button>
           ) : null}
-          {confirmDiscard ? <span className="bm-discard-tip">再点取消将放弃文字</span> : null}
+          {confirmDiscard ? <span className="bm-discard-tip">{t('ui.discardTip')}</span> : null}
         </div>
         <div className="bm-popover-foot-right">
           <button type="button" className="bm-btn ghost sm" onClick={requestCancel}>
-            {confirmDiscard ? '确认放弃' : '取消'}
+            {confirmDiscard ? t('ui.confirmDiscard') : t('ui.cancel')}
           </button>
           <button type="button" className="bm-btn primary sm" onClick={() => void handleConfirm()} disabled={busy}>
-            {busy ? '保存中…' : submitLabel}
+            <span>{busy ? t('ui.saving') : resolvedSubmitLabel}</span>
+            {!busy ? <kbd className="bm-kbd">{shortcutLabel}</kbd> : null}
           </button>
         </div>
       </div>

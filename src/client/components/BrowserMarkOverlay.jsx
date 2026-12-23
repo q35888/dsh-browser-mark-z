@@ -5,33 +5,45 @@ import {
   addAnnotationItem,
   applyAfterAddBehavior,
   applyLocalSettings,
+  cacheRawSceneViewport,
   clearAllAnnotations,
+  closeLightbox,
+  computeSceneKey,
   deleteAnnotationItem,
   flashHighlightItem,
   getMarkState,
   hydrateFromHost,
   hydrateSettingsFromHost,
+  openLightbox,
   sendAllToAgent,
   setComposerOpen,
   setDrawerOpen,
   setMode,
+  setQuickSettingsOpen,
+  setStoreTranslator,
   showToast,
   toggleCollapsed,
   togglePinsVisible,
   updateAnnotationComment,
   updateItemRectsFromProbe,
+  updateQuickSettings,
   useMarkStore,
 } from '../core/store.js'
+import { createFallbackTranslator } from '../core/uiLocale.js'
 import {
   getFrameMeta,
   probeBatchElementRects,
   probeElementAt,
+  scrollWebviewBy,
 } from '../core/webviewProbe.js'
 import { AnnotationsDrawer } from './AnnotationsDrawer.jsx'
 import { CommentPopover } from './CommentPopover.jsx'
 import { FloatingDock } from './FloatingDock.jsx'
 import { IconClose, IconSend, IconTrash } from './Icons.jsx'
 import { RegionBoxLayer } from './RegionBoxLayer.jsx'
+
+const HOVER_THROTTLE_MS = 45
+const fallbackT = createFallbackTranslator('zh')
 
 function isFrameVisible(el) {
   if (!el || !el.isConnected) return false
@@ -54,10 +66,8 @@ function hasLoadedPage(frame) {
 }
 
 function findActiveBrowserFrame() {
-  const candidates = [
-    ...document.querySelectorAll('webview[data-sidebar-browser-frame="webview"]'),
-    ...document.querySelectorAll('iframe[data-sidebar-browser-frame]'),
-  ]
+  const candidates = document.querySelectorAll('webview[data-sidebar-browser-frame="webview"], iframe[data-sidebar-browser-frame]')
+  if (candidates.length === 0) return null
   let best = null
   let bestArea = 0
   for (const el of candidates) {
@@ -72,6 +82,16 @@ function findActiveBrowserFrame() {
   return best
 }
 
+function hasBlockingHostModal() {
+  const dialogs = document.querySelectorAll('dialog[open], [role="dialog"][aria-modal="true"]')
+  for (const el of dialogs) {
+    if (el.closest('.bm-stage, .bm-composer-popover, .bm-lightbox')) continue
+    const r = el.getBoundingClientRect()
+    if (r.width > 120 && r.height > 80) return true
+  }
+  return false
+}
+
 function sameRect(a, b) {
   if (!a && !b) return true
   if (!a || !b) return false
@@ -83,13 +103,34 @@ function sameRect(a, b) {
   )
 }
 
+function computeComposerPopoverStyle(anchorRect) {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1024
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 768
+  const width = Math.min(410, Math.max(260, vw - 24))
+  if (!anchorRect) {
+    return {
+      left: `${Math.round((vw - width) / 2)}px`,
+      bottom: '92px',
+      width: `${Math.round(width)}px`,
+    }
+  }
+  const desiredLeft = anchorRect.left + anchorRect.width / 2 - width / 2
+  const left = Math.max(12, Math.min(vw - width - 12, Math.round(desiredLeft)))
+  const bottom = Math.max(20, Math.min(vh - 220, Math.round(vh - anchorRect.top + 8)))
+  return {
+    left: `${left}px`,
+    bottom: `${bottom}px`,
+    width: `${Math.round(width)}px`,
+  }
+}
+
 /**
- * 渲染在 DSH shell.overlay 中的侧栏浏览器宿主叠加层。
- * 几何位置 1:1 锁定活跃 <webview>，完全不注入目标网页 DOM，彻底免疫任何弹窗、毛玻璃遮罩、inert 与焦点陷阱。
+ * 渲染在 DSH shell.overlay 中的侧栏浏览器宿主叠加层、输入框预览浮卡与大图预览。
+ * 几何位置 1:1 锁定活跃 <webview>，完全不注入目标网页 DOM，免疫任何弹窗、毛玻璃遮罩、inert 与焦点陷阱。
  */
-export function BrowserMarkOverlay() {
+export function BrowserMarkOverlay({ t = fallbackT } = {}) {
   const store = useMarkStore()
-  const [frameState, setFrameState] = useState({ frame: null, rect: null, url: '' })
+  const [frameState, setFrameState] = useState({ frame: null, rect: null, url: '', modalBlocked: false })
   const [hoverTarget, setHoverTarget] = useState(null)
   const [pickedTarget, setPickedTarget] = useState(null)
   const [editingPin, setEditingPin] = useState(null)
@@ -98,36 +139,56 @@ export function BrowserMarkOverlay() {
   const pickPointRef = useRef({ x: 0, y: 0, depth: 0 })
   const hoverPendingRef = useRef(false)
   const hoverNextPointRef = useRef(null)
+  const hoverLastAtRef = useRef(0)
+  const hoverTimerRef = useRef(null)
+  const wheelAccumRef = useRef({ dx: 0, dy: 0, x: 0, y: 0, raf: 0 })
+  const popoverDirtyRef = useRef(false)
   const captureLayerRef = useRef(null)
   const frameRef = useRef(null)
   const commitSeqRef = useRef(0)
   frameRef.current = frameState.frame
+
+  useEffect(() => {
+    setStoreTranslator(t)
+  }, [t])
 
   // 启动时加载一次宿主保存的批注偏好，初始化默认工具栏形态与标记可见性
   useEffect(() => {
     void hydrateSettingsFromHost()
   }, [])
 
-  // 监听 DOM 变化与窗口尺寸变化，实时锁定活跃侧栏浏览器 <webview> 的可视边界
+  // 轻量监听侧栏浏览器挂载与容器缩放，不再全局监听 style/class 属性变动和聊天区滚动，避免拖慢宿主
   useEffect(() => {
     let ro = null
     let observedFrame = null
+    let observedParent = null
     let rafId = 0
+    let moDebounce = null
 
     const syncFrame = () => {
       const active = findActiveBrowserFrame()
+      const modalBlocked = active ? hasBlockingHostModal() : false
       if (!active) {
-        if (observedFrame && ro) {
-          ro.unobserve(observedFrame)
+        if (ro) {
+          if (observedFrame) ro.unobserve(observedFrame)
+          if (observedParent) ro.unobserve(observedParent)
           observedFrame = null
+          observedParent = null
         }
-        setFrameState((prev) => (prev.frame === null ? prev : { frame: null, rect: null, url: '' }))
+        setFrameState((prev) => (prev.frame === null ? prev : { frame: null, rect: null, url: '', modalBlocked: false }))
         return
       }
       if (observedFrame !== active) {
-        if (observedFrame && ro) ro.unobserve(observedFrame)
+        if (ro) {
+          if (observedFrame) ro.unobserve(observedFrame)
+          if (observedParent) ro.unobserve(observedParent)
+        }
         observedFrame = active
-        if (ro) ro.observe(active)
+        observedParent = active.parentElement
+        if (ro) {
+          ro.observe(active)
+          if (observedParent) ro.observe(observedParent)
+        }
       }
       const r = active.getBoundingClientRect()
       const nextRect = {
@@ -138,8 +199,15 @@ export function BrowserMarkOverlay() {
       }
       const nextUrl = getFrameMeta(active).url
       setFrameState((prev) => {
-        if (prev.frame === active && prev.url === nextUrl && sameRect(prev.rect, nextRect)) return prev
-        return { frame: active, rect: nextRect, url: nextUrl }
+        if (
+          prev.frame === active &&
+          prev.url === nextUrl &&
+          prev.modalBlocked === modalBlocked &&
+          sameRect(prev.rect, nextRect)
+        ) {
+          return prev
+        }
+        return { frame: active, rect: nextRect, url: nextUrl, modalBlocked }
       })
     }
 
@@ -151,34 +219,61 @@ export function BrowserMarkOverlay() {
       })
     }
 
+    const scheduleDebouncedSync = () => {
+      if (moDebounce) return
+      moDebounce = setTimeout(() => {
+        moDebounce = null
+        scheduleSync()
+      }, 120)
+    }
+
     if (typeof ResizeObserver === 'function') {
       ro = new ResizeObserver(scheduleSync)
     }
 
-    const mo = new MutationObserver(scheduleSync)
+    // 仅观察 DOM 增删（如侧栏打开/关闭、系统弹窗挂载/卸载），绝不监听高频 style/class 变动
+    const mo = new MutationObserver(scheduleDebouncedSync)
     mo.observe(document.body || document.documentElement, {
       childList: true,
       subtree: true,
-      attributes: true,
-      attributeFilter: ['style', 'class', 'src', 'hidden', 'aria-hidden'],
     })
 
     window.addEventListener('resize', scheduleSync, { passive: true })
-    window.addEventListener('scroll', scheduleSync, true)
-    const poll = setInterval(syncFrame, 700)
+    // 低频兜底检测 URL 跳转或标签切换
+    const poll = setInterval(syncFrame, 1500)
     syncFrame()
 
     return () => {
       cancelAnimationFrame(rafId)
+      if (moDebounce) clearTimeout(moDebounce)
       clearInterval(poll)
       mo.disconnect()
       if (ro) ro.disconnect()
       window.removeEventListener('resize', scheduleSync)
-      window.removeEventListener('scroll', scheduleSync, true)
     }
   }, [])
 
-  // 当存在选块批注且标记可见时，低频同步页面滚动后的元素坐标
+  // 点击外部自动收起预览浮卡、批注抽屉与快捷设置
+  useEffect(() => {
+    if (!store.composerOpen && !store.drawerOpen && !store.quickSettingsOpen) return undefined
+    const onOutsidePointer = (e) => {
+      const target = e.target
+      if (!target || typeof target.closest !== 'function') return
+      if (store.composerOpen && !target.closest('.bm-composer-popover, .bm-pill, .bm-lightbox')) {
+        setComposerOpen(false)
+      }
+      if (store.drawerOpen && !target.closest('.bm-drawer, .bm-dock, .bm-lightbox')) {
+        setDrawerOpen(false)
+      }
+      if (store.quickSettingsOpen && !target.closest('.bm-quick-popover, .bm-dock')) {
+        setQuickSettingsOpen(false)
+      }
+    }
+    window.addEventListener('pointerdown', onOutsidePointer, true)
+    return () => window.removeEventListener('pointerdown', onOutsidePointer, true)
+  }, [store.composerOpen, store.drawerOpen, store.quickSettingsOpen])
+
+  // 当存在选块批注且标记可见时，低频同步页面滚动后的元素坐标（仅同步当前页面的条目）
   useEffect(() => {
     const frame = frameState.frame
     const hasElementPins = store.items.some((i) => i.kind === 'element' && i.selector)
@@ -186,7 +281,9 @@ export function BrowserMarkOverlay() {
     let alive = true
     const refresh = async () => {
       const current = getMarkState().items
-      const map = await probeBatchElementRects(frame, current)
+      const activeUrl = getFrameMeta(frame).url
+      const samePage = activeUrl ? current.filter((i) => !i.pageUrl || i.pageUrl === activeUrl) : current
+      const map = await probeBatchElementRects(frame, samePage)
       if (alive && map) void updateItemRectsFromProbe(map)
     }
     const timer = setInterval(refresh, 1200)
@@ -237,9 +334,21 @@ export function BrowserMarkOverlay() {
     }
   }, [store.mode])
 
-  // 全局 Esc / 上下键调整父子元素层级（当焦点在批注输入框内时交由 CommentPopover 自行防误丢处理）
+  useEffect(() => () => {
+    if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current)
+    if (wheelAccumRef.current.raf) cancelAnimationFrame(wheelAccumRef.current.raf)
+  }, [])
+
+  // 全局 Esc / 上下键调整父子元素层级
   useEffect(() => {
     const onKeyDown = (e) => {
+      if (e.key === 'Escape' && store.lightbox) {
+        e.preventDefault()
+        e.stopPropagation()
+        closeLightbox()
+        return
+      }
+
       const activeEl = document.activeElement
       const activeTag = (activeEl?.tagName || '').toLowerCase()
       const inInput = activeTag === 'input' || activeTag === 'textarea' || activeEl?.isContentEditable
@@ -254,6 +363,10 @@ export function BrowserMarkOverlay() {
         if (pickedTarget) {
           commitSeqRef.current += 1
           setPickedTarget(null)
+          return
+        }
+        if (store.quickSettingsOpen) {
+          setQuickSettingsOpen(false)
           return
         }
         if (store.drawerOpen) {
@@ -281,7 +394,10 @@ export function BrowserMarkOverlay() {
         const maxD = Number(currentTarget.maxAncestorDepth) || 0
         const nextDepth = Math.max(0, Math.min(maxD, (Number(currentTarget.ancestorDepth) || 0) + delta))
         pickPointRef.current.depth = nextDepth
-        void probeElementAt(frame, pickPointRef.current.x, pickPointRef.current.y, nextDepth).then((res) => {
+        const vp = captureLayerRef.current?.getBoundingClientRect()
+        void probeElementAt(frame, pickPointRef.current.x, pickPointRef.current.y, nextDepth, {
+          hostViewport: vp ? { width: vp.width, height: vp.height } : null,
+        }).then((res) => {
           if (!res) return
           if (pickedTarget) setPickedTarget(res)
           else setHoverTarget(res)
@@ -290,7 +406,7 @@ export function BrowserMarkOverlay() {
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [store.mode, store.drawerOpen, store.composerOpen, pickedTarget, hoverTarget, editingPin])
+  }, [store.mode, store.drawerOpen, store.quickSettingsOpen, store.composerOpen, store.lightbox, pickedTarget, hoverTarget, editingPin])
 
   const runHoverProbe = useCallback((x, y) => {
     const frame = frameRef.current
@@ -302,10 +418,27 @@ export function BrowserMarkOverlay() {
       hoverPendingRef.current = true
       try {
         while (hoverNextPointRef.current) {
+          const waitMs = HOVER_THROTTLE_MS - (Date.now() - hoverLastAtRef.current)
+          if (waitMs > 0) {
+            await new Promise((resolve) => {
+              hoverTimerRef.current = setTimeout(() => {
+                hoverTimerRef.current = null
+                resolve()
+              }, waitMs)
+            })
+          }
           const pt = hoverNextPointRef.current
+          if (!pt) break
           hoverNextPointRef.current = null
-          pickPointRef.current = { x: pt.x, y: pt.y, depth: 0 }
-          const hit = await probeElementAt(frame, pt.x, pt.y, 0)
+          hoverLastAtRef.current = Date.now()
+          // 鼠标明显移动后才重置父子层级，微抖动保留用户刚调好的层级
+          const moved = Math.hypot(pt.x - pickPointRef.current.x, pt.y - pickPointRef.current.y) > 6
+          const depth = moved ? 0 : pickPointRef.current.depth
+          pickPointRef.current = { x: pt.x, y: pt.y, depth }
+          const vp = captureLayerRef.current?.getBoundingClientRect()
+          const hit = await probeElementAt(frame, pt.x, pt.y, depth, {
+            hostViewport: vp ? { width: vp.width, height: vp.height } : null,
+          })
           if (getMarkState().mode === 'pick') {
             setHoverTarget(hit)
           }
@@ -323,6 +456,29 @@ export function BrowserMarkOverlay() {
     runHoverProbe(Math.round(e.clientX - r.left), Math.round(e.clientY - r.top))
   }
 
+  // 选块模式下允许滚轮滚动网页，不再需要频繁切回浏览
+  const handlePickWheel = (e) => {
+    if (pickedTarget || !frameState.frame || !captureLayerRef.current) return
+    const r = captureLayerRef.current.getBoundingClientRect()
+    const acc = wheelAccumRef.current
+    acc.dx += e.deltaX
+    acc.dy += e.deltaY
+    acc.x = Math.round(e.clientX - r.left)
+    acc.y = Math.round(e.clientY - r.top)
+    setHoverTarget(null)
+    if (!acc.raf) {
+      acc.raf = requestAnimationFrame(() => {
+        const { dx, dy, x, y } = acc
+        acc.dx = 0
+        acc.dy = 0
+        acc.raf = 0
+        if (frameRef.current) {
+          void scrollWebviewBy(frameRef.current, dx, dy, x, y)
+        }
+      })
+    }
+  }
+
   const handlePickClick = async (e) => {
     if (e.button !== 0 || !captureLayerRef.current || !frameState.frame) return
     e.preventDefault()
@@ -330,13 +486,18 @@ export function BrowserMarkOverlay() {
     const r = captureLayerRef.current.getBoundingClientRect()
     const x = Math.round(e.clientX - r.left)
     const y = Math.round(e.clientY - r.top)
-    pickPointRef.current = { x, y, depth: 0 }
-    const hit = await probeElementAt(frameState.frame, x, y, 0)
+    // 保留点击前通过 ↑↓ 调好的父子层级，避免点击瞬间重置回最内层子元素
+    const nearPrev = Math.hypot(x - pickPointRef.current.x, y - pickPointRef.current.y) <= 8
+    const depth = nearPrev ? pickPointRef.current.depth : 0
+    pickPointRef.current = { x, y, depth }
+    const hit = await probeElementAt(frameState.frame, x, y, depth, {
+      hostViewport: { width: r.width, height: r.height },
+    })
     if (hit) {
       setHoverTarget(hit)
       setPickedTarget(hit)
     } else {
-      showToast('info', '未能识别该位置元素，可改用「框选」模式直接圈选评价')
+      showToast('info', t('ui.toastPickMiss'))
     }
   }
 
@@ -345,7 +506,10 @@ export function BrowserMarkOverlay() {
     const maxD = Number(pickedTarget.maxAncestorDepth) || 0
     const nextDepth = Math.max(0, Math.min(maxD, (Number(pickedTarget.ancestorDepth) || 0) + delta))
     pickPointRef.current.depth = nextDepth
-    const hit = await probeElementAt(frameState.frame, pickPointRef.current.x, pickPointRef.current.y, nextDepth)
+    const vp = captureLayerRef.current?.getBoundingClientRect()
+    const hit = await probeElementAt(frameState.frame, pickPointRef.current.x, pickPointRef.current.y, nextDepth, {
+      hostViewport: vp ? { width: vp.width, height: vp.height } : null,
+    })
     if (hit) {
       setPickedTarget(hit)
       setHoverTarget(hit)
@@ -360,49 +524,79 @@ export function BrowserMarkOverlay() {
         ? { width: frameState.rect.width, height: frameState.rect.height }
         : null
       const frameMeta = getFrameMeta(frame)
+      const itemPageUrl = meta.pageUrl || frameMeta.url
+      const itemPageTitle = meta.pageTitle || frameMeta.title
+      const scrollX = Number(meta.scrollX) || 0
+      const scrollY = Number(meta.scrollY) || 0
+      const sceneKey = computeSceneKey({
+        pageUrl: itemPageUrl,
+        scrollX,
+        scrollY,
+        inModal: itemBase.inModal,
+        modalLabel: itemBase.modalLabel,
+      })
+
       const id = `bm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
       const { sessionId, items, snapshotId } = getMarkState()
       const nextIndex = items.length + 1
       const settings = await fetchMarkSettings({ timeoutMs: 6000 }).catch(() => null)
       if (commitId !== commitSeqRef.current) return false
       if (!settings) {
-        showToast('error', '暂时读不到截图设置，请重试')
+        showToast('error', t('ui.toastSettingsFail'))
         return false
       }
       applyLocalSettings(settings)
-      const previewItems = [...items, { ...itemBase, id, index: nextIndex }]
-      const { shotDataUrl, overviewDataUrl } = await captureAnnotation(frame, viewport, previewItems, settings)
+      const enrichedBase = {
+        ...itemBase,
+        pageUrl: itemPageUrl,
+        pageTitle: itemPageTitle,
+        scrollX,
+        scrollY,
+        sceneKey,
+      }
+      const previewItems = [...items, { ...enrichedBase, id, index: nextIndex }]
+      const { shotDataUrl, overviewDataUrl } = await captureAnnotation(frame, viewport, previewItems, settings, {
+        onRawCaptured: (rawDataUrl) => {
+          cacheRawSceneViewport(sceneKey, {
+            dataUrl: rawDataUrl,
+            viewport,
+            pageUrl: itemPageUrl,
+            pageTitle: itemPageTitle,
+          })
+        },
+      })
       if (commitId !== commitSeqRef.current) return false
       const current = getMarkState()
       if (current.sessionId !== sessionId || current.snapshotId !== snapshotId || frame !== frameRef.current || getFrameMeta(frame).url !== frameMeta.url) {
-        showToast('info', '页面、会话或批注已变化，请重新确认')
+        showToast('info', t('ui.toastStateChanged'))
         return false
       }
       const added = await addAnnotationItem(
         {
-          ...itemBase,
+          ...enrichedBase,
           id,
           index: nextIndex,
           shotDataUrl,
           createdAt: Date.now(),
         },
         {
-          pageUrl: meta.pageUrl || frameMeta.url,
-          pageTitle: meta.pageTitle || frameMeta.title,
+          pageUrl: itemPageUrl,
+          pageTitle: itemPageTitle,
           viewport,
           overviewDataUrl,
+          overviewSceneKey: sceneKey,
         },
       )
       if (!added || commitId !== commitSeqRef.current) return false
       applyAfterAddBehavior(settings)
       const missing = (['both', 'detail'].includes(settings.scope) && !shotDataUrl) ||
         (['both', 'overview'].includes(settings.scope) && !overviewDataUrl)
-      if (missing) showToast('info', `已添加 #${nextIndex} 批注，部分截图未获取`)
-      else showToast('ok', `已添加 #${nextIndex} ${itemBase.kind === 'region' ? '框选' : '选块'}批注`)
+      if (missing) showToast('info', t('ui.toastAddedPartial', { index: nextIndex }))
+      else showToast('ok', t('ui.toastAdded', { index: nextIndex, kind: t(itemBase.kind === 'region' ? 'ui.region' : 'ui.pick') }))
       return true
     } catch (error) {
       if (commitId === commitSeqRef.current) {
-        showToast('error', `保存批注失败：${error?.message || '请重试'}`)
+        showToast('error', t('ui.toastSaveFail', { reason: error?.message || '' }))
       }
       return false
     }
@@ -430,6 +624,8 @@ export function BrowserMarkOverlay() {
       {
         pageUrl: pickedTarget.pageUrl,
         pageTitle: pickedTarget.pageTitle,
+        scrollX: pickedTarget.scrollX,
+        scrollY: pickedTarget.scrollY,
       },
     )
     if (!added) return
@@ -444,7 +640,7 @@ export function BrowserMarkOverlay() {
         comment: regionPayload.comment,
         tag: 'region',
         selector: '',
-        label: `区域 ${regionPayload.rect.width}×${regionPayload.rect.height}`,
+        label: t('ui.regionLabel', { width: regionPayload.rect.width, height: regionPayload.rect.height }),
         text: '',
         inModal: regionPayload.inModal,
         modalLabel: regionPayload.modalLabel,
@@ -454,6 +650,8 @@ export function BrowserMarkOverlay() {
       {
         pageUrl: regionPayload.pageUrl,
         pageTitle: regionPayload.pageTitle,
+        scrollX: regionPayload.scrollX,
+        scrollY: regionPayload.scrollY,
       },
     )
   }
@@ -464,11 +662,13 @@ export function BrowserMarkOverlay() {
     ? { width: frameState.rect.width, height: frameState.rect.height }
     : null
   const activeReticle = pickedTarget || hoverTarget
+  const currentUrl = frameState.url
+  const composerPopoverStyle = computeComposerPopoverStyle(store.composerAnchorRect)
 
   return (
     <>
-      {/* 1. 侧栏浏览器宿主覆盖层：始终位于 <webview> 之上，免疫所有网页弹窗与虚化遮罩 */}
-      {frameState.frame && frameState.rect ? (
+      {/* 1. 侧栏浏览器宿主覆盖层：系统弹窗打开时自动退让，绝不压过 DSH 设置或确认框 */}
+      {frameState.frame && frameState.rect && !frameState.modalBlocked ? (
         <div
           className="bm-stage"
           style={{
@@ -485,11 +685,11 @@ export function BrowserMarkOverlay() {
             </div>
           ) : null}
 
-          {/* 已添加批注的编号角标与轮廓框：默认保存后隐藏不挡页面，开启眼睛开关或点选单条定位时显示 */}
+          {/* 已添加批注的编号角标与轮廓框（仅展示属于当前网页 URL 的标记） */}
           {store.mode !== 'region' && (store.pinsVisible || store.highlightItemId) ? (
             <div className="bm-pins-layer">
               {store.items
-                .filter((item) => store.pinsVisible || item.id === store.highlightItemId)
+                .filter((item) => (store.pinsVisible || item.id === store.highlightItemId) && (!item.pageUrl || !currentUrl || item.pageUrl === currentUrl))
                 .map((item) => {
                   if (!item.rect) return null
                   const isFlashed = store.highlightItemId === item.id
@@ -508,7 +708,7 @@ export function BrowserMarkOverlay() {
                       <button
                         type="button"
                         className={`bm-pin-badge is-${item.kind}`}
-                        title={`#${item.index} ${item.comment || item.label || '点击查看/编辑'}`}
+                        title={t('ui.pinTooltip', { index: item.index, text: item.comment || item.label || t('ui.pinEditDefault') })}
                         onMouseDown={(e) => e.stopPropagation()}
                         onPointerDown={(e) => e.stopPropagation()}
                         onClick={(e) => {
@@ -524,23 +724,25 @@ export function BrowserMarkOverlay() {
             </div>
           ) : null}
 
-          {/* 选块模式捕获层：拦截鼠标点击避免误关闭网页弹窗，通过无状态 DOM 探针精准定位弹窗/页面元素 */}
+          {/* 选块模式捕获层：支持滚轮滚页、保留 ↑↓ 层级、未写字时直接点击切换元素 */}
           {store.mode === 'pick' ? (
             <div
               ref={captureLayerRef}
               className={`bm-pick-layer${pickedTarget ? ' is-locked' : ''}`}
               onPointerMove={handlePickMove}
+              onWheel={handlePickWheel}
               onPointerLeave={() => {
                 if (!pickedTarget) setHoverTarget(null)
               }}
               onPointerDown={(e) => {
-                if (!pickedTarget && e.button === 0) {
+                if (e.button !== 0) return
+                if (!pickedTarget || !popoverDirtyRef.current) {
                   void handlePickClick(e)
                 }
               }}
             >
               {!pickedTarget ? (
-                <div className="bm-stage-hint">点击元素批注 · ↑↓ 调层级 · Esc 退出</div>
+                <div className="bm-stage-hint">{t('ui.pickHint')}</div>
               ) : null}
 
               {activeReticle?.rect ? (
@@ -554,7 +756,7 @@ export function BrowserMarkOverlay() {
                   }}
                 >
                   <div className={`bm-reticle-tag${activeReticle.rect.y < 28 ? ' is-inside' : ''}`}>
-                    {activeReticle.inModal ? <span className="bm-reticle-modal">弹窗</span> : null}
+                    {activeReticle.inModal ? <span className="bm-reticle-modal">{t('ui.modalBadge')}</span> : null}
                     <span>{activeReticle.label || `<${activeReticle.tag}>`}</span>
                     <span className="bm-reticle-dim">
                       {activeReticle.rect.width}×{activeReticle.rect.height}
@@ -565,6 +767,7 @@ export function BrowserMarkOverlay() {
 
               {pickedTarget?.rect ? (
                 <CommentPopover
+                  t={t}
                   kind="element"
                   anchorRect={pickedTarget.rect}
                   viewport={viewport}
@@ -575,9 +778,11 @@ export function BrowserMarkOverlay() {
                   ancestorDepth={pickedTarget.ancestorDepth || 0}
                   maxAncestorDepth={pickedTarget.maxAncestorDepth || 0}
                   reserveBottomPx={62}
+                  onDirtyChange={(dirty) => { popoverDirtyRef.current = dirty }}
                   onStepAncestor={handleStepAncestor}
                   onCancel={() => {
                     commitSeqRef.current += 1
+                    popoverDirtyRef.current = false
                     setPickedTarget(null)
                   }}
                   onSubmit={handleConfirmElement}
@@ -590,6 +795,7 @@ export function BrowserMarkOverlay() {
           {store.mode === 'region' && viewport ? (
             <RegionBoxLayer
               key={frameState.url || 'region'}
+              t={t}
               frame={frameState.frame}
               viewport={viewport}
               defaultIncludeDom={store.settings.regionIncludeDom}
@@ -602,21 +808,22 @@ export function BrowserMarkOverlay() {
           {/* 点击已放置标记进行编辑 */}
           {editingPin?.rect && viewport ? (
             <CommentPopover
+              t={t}
               kind={editingPin.kind}
               anchorRect={editingPin.rect}
               viewport={viewport}
-              title={`#${editingPin.index} ${editingPin.label || '批注'}`}
+              title={`#${editingPin.index} ${editingPin.label || t('ui.markShort')}`}
               tooltip={editingPin.selector || `${editingPin.rect.width} × ${editingPin.rect.height} px`}
               inModal={editingPin.inModal}
               modalLabel={editingPin.modalLabel}
               initialComment={editingPin.comment || ''}
-              submitLabel="保存修改"
+              submitLabel={t('ui.saveEdit')}
               reserveBottomPx={62}
               onCancel={() => setEditingPin(null)}
               onSubmit={async (nextComment) => {
                 if (!await updateAnnotationComment(editingPin.id, nextComment)) return
                 setEditingPin(null)
-                showToast('ok', `已更新 #${editingPin.index} 批注`)
+                showToast('ok', t('ui.toastUpdated', { index: editingPin.index }))
               }}
             />
           ) : null}
@@ -624,13 +831,17 @@ export function BrowserMarkOverlay() {
           {/* 批注清单抽屉 */}
           {store.drawerOpen ? (
             <AnnotationsDrawer
+              t={t}
               items={store.items}
+              settings={store.settings}
               sending={store.sending}
               onSelectItem={(item) => {
                 setDrawerOpen(false)
                 setMode('browse')
                 flashHighlightItem(item.id)
               }}
+              onPreviewImage={(src, alt) => openLightbox(src, alt)}
+              onOpenQuickSettings={() => setQuickSettingsOpen(true)}
               onUpdateComment={(id, text) => updateAnnotationComment(id, text)}
               onDeleteItem={(id) => void deleteAnnotationItem(id)}
               onClearAll={() => void clearAllAnnotations()}
@@ -641,76 +852,95 @@ export function BrowserMarkOverlay() {
 
           {/* 底部悬浮胶囊工具栏（框选已画框时隐藏让位，避免遮挡底部手柄） */}
           <FloatingDock
+            t={t}
             mode={store.mode}
             count={store.items.length}
             pinsVisible={store.pinsVisible}
             collapsed={store.collapsed}
             drawerOpen={store.drawerOpen}
+            quickSettingsOpen={store.quickSettingsOpen}
+            settings={store.settings}
             sending={store.sending || store.syncing}
             hidden={store.mode === 'region' && regionHasBox}
             viewport={viewport}
             onChangeMode={setMode}
             onTogglePins={togglePinsVisible}
             onToggleDrawer={() => setDrawerOpen((v) => !v)}
+            onToggleQuickSettings={(next) => setQuickSettingsOpen((v) => (typeof next === 'boolean' ? next : !v))}
+            onUpdateQuickSettings={updateQuickSettings}
             onToggleCollapsed={toggleCollapsed}
             onSend={() => void handleSendAll()}
           />
         </div>
       ) : null}
 
-      {/* 2. 对话输入框胶囊展开的批注预览浮卡（同在 shell.overlay 内，绝不写 document.body） */}
+      {/* 2. 对话输入框胶囊展开的批注预览浮卡（锚定于胶囊正上方，点外部即收起） */}
       {store.composerOpen && store.items.length > 0 ? (
         <div
           className="bm-composer-popover"
+          style={composerPopoverStyle}
           onMouseDown={(e) => e.stopPropagation()}
           onPointerDown={(e) => e.stopPropagation()}
         >
           <div className="bm-drawer-head">
             <div className="bm-drawer-title">
-              <span>页面批注</span>
+              <span>{t('ui.drawerTitle')}</span>
               <span className="bm-count-badge">{store.items.length}</span>
             </div>
-            <button type="button" className="bm-icon-btn sm" title="收起" onClick={() => setComposerOpen(false)}>
+            <button type="button" className="bm-icon-btn sm" title={t('ui.collapse')} onClick={() => setComposerOpen(false)}>
               <IconClose />
             </button>
           </div>
           <div className="bm-composer-note">
-            {store.settings.autoAttach
-              ? '批注会随下一条消息附带，也可立即发送。'
-              : '已关闭自动附带，请点击下方「立即发送」或使用 /mark-send。'}
+            {store.settings.scope === 'none'
+              ? t('ui.composerNoteNoImages')
+              : store.settings.autoAttach
+                ? t('ui.composerNoteAuto')
+                : t('ui.composerNoteManual')}
           </div>
           <ul className="bm-drawer-list">
             {store.items.map((item) => {
               const thumb = item.shotDataUrl || shotUrl(item.shot)
               return (
                 <li key={item.id} className="bm-drawer-row">
-                  <button
-                    type="button"
-                    className="bm-drawer-main"
-                    onClick={() => flashHighlightItem(item.id)}
-                  >
-                    <div className="bm-drawer-row-top">
-                      <span className={`bm-num-dot is-${item.kind}`}>{item.index}</span>
-                      <span className={`bm-kind-tag is-${item.kind}`}>
-                        {item.kind === 'region' ? '框选' : '选块'}
-                      </span>
-                      {item.inModal ? <span className="bm-modal-tag">弹窗</span> : null}
-                      <span className="bm-drawer-target">
-                        {item.kind === 'region'
-                          ? `${item.rect?.width || 0}×${item.rect?.height || 0} px`
-                          : item.label || item.selector}
-                      </span>
-                    </div>
-                    <div className="bm-drawer-comment">
-                      {item.comment || <span className="bm-muted">（未填写文字）</span>}
-                    </div>
-                  </button>
+                  <div className="bm-drawer-content">
+                    <button
+                      type="button"
+                      className="bm-drawer-main"
+                      onClick={() => flashHighlightItem(item.id)}
+                    >
+                      <div className="bm-drawer-row-top">
+                        <span className={`bm-num-dot is-${item.kind}`}>{item.index}</span>
+                        <span className={`bm-kind-tag is-${item.kind}`}>
+                          {t(item.kind === 'region' ? 'ui.region' : 'ui.pick')}
+                        </span>
+                        {item.inModal ? <span className="bm-modal-tag">{t('ui.modalBadge')}</span> : null}
+                        <span className="bm-drawer-target">
+                          {item.kind === 'region'
+                            ? `${item.rect?.width || 0}×${item.rect?.height || 0} px`
+                            : item.label || item.selector}
+                        </span>
+                      </div>
+                      <div className="bm-drawer-comment">
+                        {item.comment || <span className="bm-muted">{t('ui.noText')}</span>}
+                      </div>
+                    </button>
+                  </div>
                   <div className="bm-drawer-side">
-                    {thumb ? <img className="bm-thumb" src={thumb} alt={`批注 #${item.index}`} /> : null}
+                    {thumb ? (
+                      <button
+                        type="button"
+                        className="bm-thumb-btn"
+                        title={t('ui.lightboxZoomHint')}
+                        onClick={() => openLightbox(thumb, `#${item.index} ${item.comment || ''}`)}
+                      >
+                        <img className="bm-thumb" src={thumb} alt={`#${item.index}`} />
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="bm-icon-btn sm danger"
-                      title="移除"
+                      title={t('ui.remove')}
                       onClick={() => void deleteAnnotationItem(item.id)}
                     >
                       <IconTrash />
@@ -721,8 +951,8 @@ export function BrowserMarkOverlay() {
             })}
           </ul>
           <div className="bm-drawer-foot">
-              <button type="button" className="bm-btn ghost sm" disabled={store.sending || store.syncing} onClick={() => void clearAllAnnotations()}>
-              清空
+            <button type="button" className="bm-btn ghost sm" disabled={store.sending || store.syncing} onClick={() => void clearAllAnnotations()}>
+              {t('ui.clear')}
             </button>
             <button
               type="button"
@@ -731,8 +961,33 @@ export function BrowserMarkOverlay() {
               onClick={() => void handleSendAll()}
             >
               <IconSend size={12} />
-              <span>{store.sending ? '发送中…' : '立即发送'}</span>
+              <span>{store.sending ? t('ui.sendingEllipsis') : t('ui.sendNow')}</span>
             </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* 3. 截图大图预览灯箱（点击遮罩或按 Esc 关闭） */}
+      {store.lightbox ? (
+        <div
+          className="bm-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={store.lightbox.alt || t('receiptOverview')}
+          onClick={closeLightbox}
+        >
+          <div className="bm-lightbox-inner" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="bm-lightbox-close"
+              title={t('ui.lightboxClose')}
+              aria-label={t('ui.lightboxClose')}
+              onClick={closeLightbox}
+            >
+              <IconClose size={16} />
+            </button>
+            <img className="bm-lightbox-img" src={store.lightbox.src} alt={store.lightbox.alt || ''} />
+            {store.lightbox.alt ? <div className="bm-lightbox-caption">{store.lightbox.alt}</div> : null}
           </div>
         </div>
       ) : null}

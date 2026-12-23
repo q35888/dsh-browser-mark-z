@@ -81,3 +81,45 @@ test('composer counts only pending annotations, not unrelated or already claimed
   assert.equal(countQueuedMarks({ 'next-turn': [unrelated, mark('direct', 3)], 'next-step': [mark('command', 2)] }), 5)
   assert.equal(countQueuedMarks({ 'next-turn': [], 'next-step': [] }), 0)
 })
+
+test('receipt preserves extraText from source or trailing text blocks and multi-scene overviewShots', () => {
+  const def = createMarkChatNodeDefinition()
+  const items = [{ id: 'a1', index: 1, comment: '改一下间距' }]
+  const source = buildSourceMeta(
+    {
+      items,
+      snapshotId: 's-extra',
+      pageTitle: '多屏测试',
+      overviewShot: { filename: 'ov-2.jpg' },
+      overviewShots: [
+        { sceneKey: 's1', pageUrl: 'http://a', pageTitle: 'A', shot: { filename: 'ov-1.jpg' } },
+        { sceneKey: 's2', pageUrl: 'http://b', pageTitle: 'B', shot: { filename: 'ov-2.jpg' } },
+      ],
+    },
+    'command',
+    '请顺便统一圆角',
+  )
+  const msg = createMarkUserMessage({
+    source,
+    content: [
+      { type: 'text', text: '## 页面批注快照' },
+      { type: 'text', text: '请顺便统一圆角' },
+      { type: 'image', attachment: { name: 'page-mark-overview.jpg' } },
+      { type: 'image', attachment: { name: 'page-mark-overview-2.jpg' } },
+    ],
+  })
+  const node = materialize(def, appended(msg, 90))
+  assert.equal(node.data.extraText, '请顺便统一圆角')
+  assert.equal(node.data.overviewShots.length, 2)
+
+  // 兼容旧消息：source 没有 extraText 字段时从 content[1] 兜底提取
+  const legacyMsg = createMarkUserMessage({
+    source: { ...source, extraText: '' },
+    content: [
+      { type: 'text', text: '## 页面批注快照' },
+      { type: 'text', text: '旧消息补充说明' },
+    ],
+  })
+  const legacyNode = materialize(def, appended(legacyMsg, 91))
+  assert.equal(legacyNode.data.extraText, '旧消息补充说明')
+})

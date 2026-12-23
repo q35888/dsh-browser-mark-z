@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react'
+import React, { useEffect, useRef } from 'react'
 import { countQueuedMarks, hasChatReceipt } from '../core/receipts.js'
 import {
   dismissReceipt,
@@ -10,13 +10,14 @@ import {
 import { IconClose, IconMarkBadge, IconSend } from './Icons.jsx'
 
 /**
- * 挂载在 conversation.composer.dock 的英语健身房风格状态胶囊。
+ * 挂载在 conversation.composer.dock 的状态胶囊。
  * 待发、已提交和对话记录各有独立依据；离开队列本身不等于送达。
  */
 export function ComposerDockPill({ sessionId, useProjection, useChat, t }) {
   const store = useMarkStore()
+  const pillRef = useRef(null)
   const active = store.sessionId === sessionId
-  const { items, composerOpen, sending, syncing } = store
+  const { items, composerOpen, sending, syncing, settings } = store
   const receipt = active ? store.receipt : null
   const error = active ? store.sendError : ''
   const queued = useProjection('inbox', countQueuedMarks)
@@ -38,6 +39,17 @@ export function ComposerDockPill({ sessionId, useProjection, useChat, t }) {
   const status = queued ? t('receiptQueued', { count: queued })
     : inChat ? t('receiptAdded') : receipt ? t('receiptSubmitted', { count: receipt.count }) : ''
 
+  const noImages = settings?.scope === 'none'
+  const manualOnly = settings?.autoAttach === false
+
+  const togglePopover = () => {
+    const r = pillRef.current?.getBoundingClientRect?.()
+    const anchor = r
+      ? { left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
+      : null
+    setComposerOpen((v) => !v, anchor)
+  }
+
   return (
     <div className="bm-composer-entry">
       {status ? <span className="bm-receipt" role="status"><IconMarkBadge size={14} />{status}</span> : null}
@@ -45,18 +57,20 @@ export function ComposerDockPill({ sessionId, useProjection, useChat, t }) {
         <span>{t('receiptError', { reason: error })}</span>
         <button type="button" aria-label={t('receiptDismiss')} onClick={dismissReceipt}><IconClose /></button>
       </span> : null}
-      {pending ? <div className="bm-pill" data-expanded={composerOpen ? 'true' : 'false'}>
+      {pending ? <div ref={pillRef} className="bm-pill" data-expanded={composerOpen ? 'true' : 'false'}>
         <button
           type="button"
           className="bm-pill-main"
           title={t('receiptReview')}
           aria-expanded={composerOpen}
-          onClick={() => setComposerOpen((v) => !v)}
+          onClick={togglePopover}
         >
           <span className="bm-pill-badge">
             <IconMarkBadge size={12} />
           </span>
           <span className="bm-pill-text">{t('receiptCount', { count: items.length })}</span>
+          {noImages ? <span className="bm-pill-flag" title={t('ui.statusNoImagesTitle')}>{t('ui.statusNoImages')}</span> : null}
+          {!noImages && manualOnly ? <span className="bm-pill-flag" title={t('ui.statusManualTitle')}>{t('ui.statusManual')}</span> : null}
         </button>
         <button
           type="button"

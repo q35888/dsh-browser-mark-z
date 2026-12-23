@@ -5,6 +5,9 @@
 export function formatBatchForAgent(batch, options = {}) {
   if (!batch || !Array.isArray(batch.items) || batch.items.length === 0) return ''
   const detail = options?.detail === 'minimal' || options?.detail === 'full' ? options.detail : 'standard'
+  const attachedSet = options?.attachedFilenames instanceof Set ? options.attachedFilenames : null
+  const skipReason = options?.skipReason || ''
+  const skippedImages = Number(options?.skippedImages) || 0
 
   const lines = []
   lines.push('## 页面批注快照 (Page Mark)')
@@ -14,9 +17,32 @@ export function formatBatchForAgent(batch, options = {}) {
   if (batch.viewport) {
     lines.push(`- 视口尺寸: ${batch.viewport.width}×${batch.viewport.height}px`)
   }
-  if (batch.overviewShot?.fullPath) {
-    lines.push(`- 总览标注截图: ${batch.overviewShot.fullPath}`)
+
+  const overviews = Array.isArray(batch.overviewShots) && batch.overviewShots.length > 0
+    ? batch.overviewShots.filter((entry) => entry?.shot?.fullPath)
+    : batch.overviewShot?.fullPath
+      ? [{ pageUrl: batch.pageUrl, pageTitle: batch.pageTitle, shot: batch.overviewShot }]
+      : []
+
+  if (overviews.length === 1) {
+    const ov = overviews[0]
+    const attachedNote = attachedSet && !attachedSet.has(ov.shot.filename) ? '（未直接附图，可按需用 read_image 读取）' : ''
+    lines.push(`- 总览标注截图: ${ov.shot.fullPath}${attachedNote}`)
+  } else if (overviews.length > 1) {
+    lines.push(`- 总览标注截图（共 ${overviews.length} 屏）:`)
+    overviews.forEach((ov, idx) => {
+      const label = ov.pageTitle || ov.pageUrl || `第 ${idx + 1} 屏`
+      const attachedNote = attachedSet && !attachedSet.has(ov.shot.filename) ? '（未直接附图，可按需用 read_image 读取）' : ''
+      lines.push(`  - 屏 ${idx + 1}（${label}）: ${ov.shot.fullPath}${attachedNote}`)
+    })
   }
+
+  if (skipReason === 'model_no_image') {
+    lines.push('- 附图状态: 当前模型不支持图片输入，已降级为结构化纯文本上下文')
+  } else if (skipReason === 'limit_reached' && skippedImages > 0 && attachedSet) {
+    lines.push(`- 附图状态: 受单次附图限制，已直接附带 ${attachedSet.size} 张截图，略过 ${skippedImages} 张`)
+  }
+
   lines.push(`- 批注数量: ${batch.items.length}`)
   lines.push('')
 
@@ -26,6 +52,10 @@ export function formatBatchForAgent(batch, options = {}) {
       ? ` [位于弹窗内${item.modalLabel ? `: ${item.modalLabel}` : ''}]`
       : ''
     lines.push(`### #${item.index} [${kindLabel}]${modalTag}`)
+
+    if (item.pageUrl && item.pageUrl !== batch.pageUrl) {
+      lines.push(`- 所在页面: ${item.pageTitle ? `${item.pageTitle} (${item.pageUrl})` : item.pageUrl}`)
+    }
 
     if (item.comment) {
       lines.push(`- 用户批注: ${item.comment}`)
@@ -81,7 +111,12 @@ export function formatBatchForAgent(batch, options = {}) {
     }
 
     if (item.shot?.fullPath) {
-      lines.push(`- 局部截图: ${item.shot.fullPath}`)
+      const unattached = attachedSet && !attachedSet.has(item.shot.filename)
+      if (!unattached) {
+        lines.push(`- 局部截图: ${item.shot.fullPath}`)
+      } else if (skipReason === 'limit_reached') {
+        lines.push(`- 局部截图: ${item.shot.fullPath}（超出单次附图上限未直接附带，可按需用 read_image 查看）`)
+      }
     }
     lines.push('')
   }

@@ -64,68 +64,124 @@ async function agentSupportsImages(ctx, agent) {
 
 /**
  * 将批次中的总览图与各局部裁剪图通过 ctx.attachments.saveImage 持久化为原生图片块。
+ * 同时校验宿主图片张数与总字节预算，并返回精准的略过原因与可自动回收的临时截图列表。
  */
 export async function buildBatchMessageContent(ctx, store, batch, extraText = '', agent = null, options = {}) {
-  const text = formatBatchForAgent(batch, { detail: options.contextDetail })
-  const content = [{ type: 'text', text }]
   const trimmedExtra = typeof extraText === 'string' ? extraText.trim() : ''
-  if (trimmedExtra) {
-    content.push({ type: 'text', text: trimmedExtra })
+
+  // 收集本批全部候选截图（先各屏总览，再各条局部）
+  const candidates = []
+  const seen = new Set()
+  const addCandidate = (shot, name) => {
+    if (!shot?.filename || seen.has(shot.filename)) return
+    seen.add(shot.filename)
+    candidates.push({ filename: shot.filename, name })
+  }
+
+  const overviews = Array.isArray(batch.overviewShots) && batch.overviewShots.length > 0
+    ? batch.overviewShots
+    : batch.overviewShot
+      ? [{ shot: batch.overviewShot }]
+      : []
+
+  overviews.forEach((entry, idx) => {
+    const name = idx === 0 ? 'page-mark-overview.jpg' : `page-mark-overview-${idx + 1}.jpg`
+    addCandidate(entry?.shot, name)
+  })
+  for (const item of batch.items || []) {
+    if (item.shot) {
+      const prefix = item.kind === 'region' ? 'region' : 'element'
+      addCandidate(item.shot, `page-mark-${item.index}-${prefix}.jpg`)
+    }
   }
 
   const attachments = ctx && typeof ctx.get === 'function' ? ctx.get('attachments') : null
-  if (!attachments || typeof attachments.saveImage !== 'function') {
-    return { content, attachedImages: 0 }
-  }
-  if (agent && !(await agentSupportsImages(ctx, agent))) {
-    return { content, attachedImages: 0 }
-  }
+  const attachedFilenames = new Set()
+  const savedShotFilenames = []
+  const imageBlocks = []
+  let skipReason = ''
+  let skippedImages = 0
 
-  const configuredMax = Number.isFinite(Number(options.maxImages)) && Number(options.maxImages) > 0
-    ? Math.min(12, Math.floor(Number(options.maxImages)))
-    : MAX_IMAGES_PER_SEND
-  const hostMax = Number(attachments.imageLimits?.maxImagesPerMessage)
-  const maxImages = Number.isFinite(hostMax) && hostMax > 0 ? Math.min(configuredMax, hostMax) : configuredMax
+  if (candidates.length === 0) {
+    skipReason = batch.scope === 'none' ? 'scope_none' : ''
+  } else if (!attachments || typeof attachments.saveImage !== 'function') {
+    skipReason = 'no_attachments_service'
+    skippedImages = candidates.length
+  } else if (agent && !(await agentSupportsImages(ctx, agent))) {
+    skipReason = 'model_no_image'
+    skippedImages = candidates.length
+  } else {
+    const configuredMax = Number.isFinite(Number(options.maxImages)) && Number(options.maxImages) > 0
+      ? Math.min(12, Math.floor(Number(options.maxImages)))
+      : MAX_IMAGES_PER_SEND
+    const hostMax = Number(attachments.imageLimits?.maxImagesPerMessage)
+    const maxImages = Number.isFinite(hostMax) && hostMax > 0 ? Math.min(configuredMax, hostMax) : configuredMax
+    const hostMaxBytes = Number(attachments.imageLimits?.maxMessageImageBytes)
+    const hasByteCap = Number.isFinite(hostMaxBytes) && hostMaxBytes > 0
+    let usedBytes = 0
 
-  const queue = []
-  const seen = new Set()
-  const pushShot = (shot, name) => {
-    if (!shot?.filename || seen.has(shot.filename) || queue.length >= maxImages) return
-    seen.add(shot.filename)
-    queue.push({ filename: shot.filename, name })
-  }
-
-  if (batch.overviewShot) {
-    pushShot(batch.overviewShot, 'page-mark-overview.jpg')
-  }
-  for (const item of batch.items) {
-    if (item.shot) {
-      const prefix = item.kind === 'region' ? 'region' : 'element'
-      pushShot(item.shot, `page-mark-${item.index}-${prefix}.jpg`)
+    for (const entry of candidates) {
+      if (imageBlocks.length >= maxImages) {
+        skippedImages += 1
+        skipReason = 'limit_reached'
+        continue
+      }
+      try {
+        const file = await store.readShot(entry.filename)
+        if (!file) continue
+        if (hasByteCap && usedBytes + file.data.length > hostMaxBytes) {
+          skippedImages += 1
+          skipReason = 'limit_reached'
+          continue
+        }
+        const saved = await attachments.saveImage({
+          data: new Uint8Array(file.data),
+          mediaType: file.mediaType,
+          name: entry.name,
+        })
+        imageBlocks.push({ type: 'image', attachment: saved })
+        attachedFilenames.add(entry.filename)
+        savedShotFilenames.push(entry.filename)
+        usedBytes += file.data.length
+      } catch {
+        skippedImages += 1
+        if (!skipReason) skipReason = 'save_failed'
+      }
     }
   }
 
-  let attachedImages = 0
-  for (const entry of queue) {
-    try {
-      const file = await store.readShot(entry.filename)
-      if (!file) continue
-      const saved = await attachments.saveImage({
-        data: new Uint8Array(file.data),
-        mediaType: file.mediaType,
-        name: entry.name,
-      })
-      content.push({ type: 'image', attachment: saved })
-      attachedImages += 1
-    } catch {
-      // 单张图片保存失败不阻断文本与其余图片投递
-    }
+  const text = formatBatchForAgent(batch, {
+    detail: options.contextDetail,
+    attachedFilenames: candidates.length > 0 ? attachedFilenames : null,
+    skippedImages,
+    skipReason,
+  })
+  const content = [{ type: 'text', text }]
+  if (trimmedExtra) {
+    content.push({ type: 'text', text: trimmedExtra })
+  }
+  for (const block of imageBlocks) {
+    content.push(block)
   }
 
-  return { content, attachedImages }
+  return {
+    content,
+    attachedImages: imageBlocks.length,
+    skippedImages,
+    skipReason,
+    savedShotFilenames,
+  }
 }
 
-export function buildSourceMeta(batch, form = 'snapshot') {
+export function buildSourceMeta(batch, form = 'snapshot', extraText = '') {
+  const overviews = Array.isArray(batch.overviewShots) && batch.overviewShots.length > 0
+    ? batch.overviewShots.map((entry) => ({
+        sceneKey: entry.sceneKey || '',
+        pageUrl: entry.pageUrl || '',
+        pageTitle: entry.pageTitle || '',
+        shot: entry.shot?.filename || '',
+      }))
+    : []
   return {
     kind: SOURCE_KIND,
     producer: SOURCE_KIND,
@@ -134,7 +190,9 @@ export function buildSourceMeta(batch, form = 'snapshot') {
     snapshotId: batch.snapshotId,
     pageTitle: batch.pageTitle,
     pageUrl: batch.pageUrl,
+    extraText: typeof extraText === 'string' ? extraText.trim() : '',
     overviewShot: batch.overviewShot?.filename || '',
+    overviewShots: overviews,
     items: batch.items.map((item) => ({
       id: item.id,
       index: item.index,
@@ -146,6 +204,8 @@ export function buildSourceMeta(batch, form = 'snapshot') {
       inModal: item.inModal,
       modalLabel: item.modalLabel,
       rect: item.rect,
+      pageUrl: item.pageUrl || batch.pageUrl || '',
+      pageTitle: item.pageTitle || batch.pageTitle || '',
       shot: item.shot?.filename || '',
     })),
   }
@@ -242,28 +302,31 @@ export function createRouter({ ctx, apiPrefix, store, settings }) {
           return sendJson(res, 400, { ok: false, error: '暂无待发送的批注' })
         }
         const currentSettings = settings.get()
-        const { content, attachedImages } = await buildBatchMessageContent(
+        const extraText = typeof body.extraText === 'string' ? body.extraText : ''
+        const { content, attachedImages, skippedImages, skipReason, savedShotFilenames } = await buildBatchMessageContent(
           ctx,
           store,
           batch,
-          body.extraText || '',
+          extraText,
           targetAgent,
           { maxImages: currentSettings.maxImages, contextDetail: currentSettings.contextDetail },
         )
         const userMessage = createMarkUserMessage({
-          source: buildSourceMeta(batch, 'direct'),
+          source: buildSourceMeta(batch, 'direct', extraText),
           content,
         })
         if (!store.isCurrent(resolvedId, batch)) {
           return sendJson(res, 409, { ok: false, stale: true, error: '批注或截图设置已变动，请核对后再试' })
         }
         targetAgent.followup(userMessage)
-        store.commitPending(resolvedId, batch.snapshotId)
+        store.commitPending(resolvedId, batch.snapshotId, { cleanupShots: savedShotFilenames })
         return sendJson(res, 200, {
           ok: true,
           messageId: userMessage.id,
           count: batch.items.length,
           attachedImages,
+          skippedImages,
+          skipReason,
           sessionId: String(targetAgent.id),
         })
       }

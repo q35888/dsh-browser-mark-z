@@ -1,14 +1,19 @@
 import { useSyncExternalStore } from 'react'
 import { MAX_ANNOTATIONS } from '#shared/constants.js'
-import { DEFAULT_SETTINGS, normalizeSettings } from '#shared/settings.js'
+import { captureOptions, DEFAULT_SETTINGS, normalizeSettings } from '#shared/settings.js'
 import {
   clearPendingBatch,
   fetchMarkSettings,
   fetchPendingState,
   removePendingItem,
+  saveMarkSettings,
   sendPendingBatch,
   syncPendingBatch,
 } from './api.js'
+import { renderAnnotatedOverview } from './capture.js'
+import { createFallbackTranslator } from './uiLocale.js'
+
+const MAX_RAW_SCENE_CACHE = 6
 
 const initialState = {
   sessionId: '',
@@ -16,7 +21,10 @@ const initialState = {
   pinsVisible: false,
   collapsed: false,
   drawerOpen: false,
+  quickSettingsOpen: false,
   composerOpen: false,
+  composerAnchorRect: null,
+  lightbox: null, // { src, alt }
   settings: { ...DEFAULT_SETTINGS },
   settingsHydrated: false,
   pageUrl: '',
@@ -24,6 +32,7 @@ const initialState = {
   viewport: null,
   snapshotId: '',
   overviewShot: '',
+  overviewShots: [],
   items: [],
   sending: false,
   syncing: false,
@@ -35,9 +44,40 @@ const initialState = {
 
 let state = initialState
 const listeners = new Set()
+const rawSceneCache = new Map() // sceneKey -> { dataUrl, viewport, pageUrl, pageTitle }
 let toastTimer = null
 let highlightTimer = null
 let hydrateSeq = 0
+let activeTranslator = createFallbackTranslator('zh')
+
+export function setStoreTranslator(fn) {
+  if (typeof fn === 'function') activeTranslator = fn
+}
+
+function tr(key, params) {
+  try {
+    return activeTranslator(key, params)
+  } catch {
+    return createFallbackTranslator('zh')(key, params)
+  }
+}
+
+export function computeSceneKey({ pageUrl = '', scrollX = 0, scrollY = 0, inModal = false, modalLabel = '' } = {}) {
+  const sx = Math.round((Number(scrollX) || 0) / 24)
+  const sy = Math.round((Number(scrollY) || 0) / 24)
+  const modalPart = inModal ? `m:${String(modalLabel || 'dialog').trim().slice(0, 40)}` : 'p'
+  return `${String(pageUrl || '').trim().slice(0, 400)}#${sx}:${sy}:${modalPart}`
+}
+
+export function cacheRawSceneViewport(sceneKey, entry) {
+  if (!sceneKey || !entry?.dataUrl || !entry?.viewport) return
+  if (rawSceneCache.has(sceneKey)) rawSceneCache.delete(sceneKey)
+  rawSceneCache.set(sceneKey, entry)
+  while (rawSceneCache.size > MAX_RAW_SCENE_CACHE) {
+    const oldestKey = rawSceneCache.keys().next().value
+    rawSceneCache.delete(oldestKey)
+  }
+}
 
 function emit() {
   for (const fn of [...listeners]) {
@@ -73,7 +113,7 @@ export function useMarkStore(selector = (s) => s) {
   return selector(snap)
 }
 
-export function showToast(kind, text, durationMs = 2600) {
+export function showToast(kind, text, durationMs = 2800) {
   if (toastTimer) {
     clearTimeout(toastTimer)
     toastTimer = null
@@ -109,22 +149,36 @@ export function flashHighlightItem(itemId, durationMs = 1500) {
   }
 }
 
+export function openLightbox(src, alt = '') {
+  if (!src) return
+  setState({ lightbox: { src, alt } })
+}
+
+export function closeLightbox() {
+  setState((prev) => (prev.lightbox ? { ...prev, lightbox: null } : prev))
+}
+
 export function setActiveSessionId(sessionId) {
   const clean = typeof sessionId === 'string' ? sessionId.trim() : ''
   if (!clean || clean === state.sessionId) return
+  rawSceneCache.clear()
   // 切换会话时先清理上一个会话的本地缓存状态，避免串会话
   setState({
     sessionId: clean,
+    mode: 'browse',
     snapshotId: '',
     items: [],
     overviewShot: '',
+    overviewShots: [],
     receipt: null,
     sendError: '',
     sending: false,
     syncing: false,
     toast: null,
     drawerOpen: false,
+    quickSettingsOpen: false,
     composerOpen: false,
+    composerAnchorRect: null,
     highlightItemId: null,
   })
   void hydrateFromHost(clean)
@@ -136,6 +190,7 @@ export function setMode(mode) {
     mode,
     collapsed: mode === 'browse' ? state.collapsed : false,
     drawerOpen: mode === 'browse' ? state.drawerOpen : false,
+    quickSettingsOpen: false,
   })
 }
 
@@ -149,15 +204,33 @@ export function toggleCollapsed() {
     collapsed: !prev.collapsed,
     mode: !prev.collapsed ? 'browse' : prev.mode,
     drawerOpen: false,
+    quickSettingsOpen: false,
   }))
 }
 
 export function setDrawerOpen(open) {
-  setState((prev) => ({ ...prev, drawerOpen: typeof open === 'function' ? open(prev.drawerOpen) : Boolean(open) }))
+  setState((prev) => {
+    const next = typeof open === 'function' ? open(prev.drawerOpen) : Boolean(open)
+    return { ...prev, drawerOpen: next, quickSettingsOpen: next ? false : prev.quickSettingsOpen }
+  })
 }
 
-export function setComposerOpen(open) {
-  setState((prev) => ({ ...prev, composerOpen: typeof open === 'function' ? open(prev.composerOpen) : Boolean(open) }))
+export function setQuickSettingsOpen(open) {
+  setState((prev) => {
+    const next = typeof open === 'function' ? open(prev.quickSettingsOpen) : Boolean(open)
+    return { ...prev, quickSettingsOpen: next, drawerOpen: next ? false : prev.drawerOpen }
+  })
+}
+
+export function setComposerOpen(open, anchorRect = undefined) {
+  setState((prev) => {
+    const next = typeof open === 'function' ? open(prev.composerOpen) : Boolean(open)
+    return {
+      ...prev,
+      composerOpen: next,
+      composerAnchorRect: next && anchorRect !== undefined ? anchorRect : next ? prev.composerAnchorRect : null,
+    }
+  })
 }
 
 export function applyLocalSettings(nextRaw, { fromInit = false } = {}) {
@@ -176,6 +249,21 @@ export function applyLocalSettings(nextRaw, { fromInit = false } = {}) {
       collapsed: shouldApplyDock ? next.dockDefault === 'collapsed' : prev.collapsed,
     }
   })
+}
+
+export async function updateQuickSettings(patch) {
+  const prevSettings = state.settings
+  const optimistic = normalizeSettings({ ...prevSettings, ...patch })
+  applyLocalSettings(optimistic)
+  try {
+    const saved = await saveMarkSettings(patch)
+    applyLocalSettings(saved)
+    return saved
+  } catch (error) {
+    applyLocalSettings(prevSettings)
+    showToast('error', tr('ui.toastQuickSaveFail', { reason: error?.message || '' }))
+    return null
+  }
 }
 
 export async function hydrateSettingsFromHost() {
@@ -199,11 +287,14 @@ export function applyAfterAddBehavior(activeSettings) {
 
 function applyHostSummary(pending) {
   if (!pending || !Array.isArray(pending.items) || pending.items.length === 0) {
+    rawSceneCache.clear()
     setState({
       items: [],
       snapshotId: '',
       overviewShot: '',
+      overviewShots: [],
       composerOpen: false,
+      composerAnchorRect: null,
       drawerOpen: false,
       highlightItemId: null,
     })
@@ -216,6 +307,7 @@ function applyHostSummary(pending) {
     pageTitle: pending.pageTitle || prev.pageTitle,
     viewport: pending.viewport || prev.viewport,
     overviewShot: pending.overviewShot || '',
+    overviewShots: Array.isArray(pending.overviewShots) ? pending.overviewShots : [],
     items: pending.items.map((item, idx) => ({
       ...item,
       index: idx + 1,
@@ -242,11 +334,11 @@ function reindexItems(items) {
 
 export async function addAnnotationItem(item, meta = {}) {
   if (state.syncing || state.sending) {
-    showToast('info', '正在处理上一条批注，请稍候重试')
+    showToast('info', tr('ui.toastBusy'))
     return false
   }
   if (state.items.length >= MAX_ANNOTATIONS) {
-    showToast('info', `每次最多添加 ${MAX_ANNOTATIONS} 条，请先发送这一批`)
+    showToast('info', tr('ui.toastMaxItems', { max: MAX_ANNOTATIONS }))
     return false
   }
   const seq = ++hydrateSeq
@@ -264,6 +356,7 @@ export async function addAnnotationItem(item, meta = {}) {
         pageTitle,
         viewport,
         overviewDataUrl: meta.overviewDataUrl || '',
+        overviewSceneKey: meta.overviewSceneKey || item.sceneKey || '',
         items: nextItems,
       },
       meta.timeoutMs !== undefined ? { timeoutMs: meta.timeoutMs } : undefined,
@@ -272,7 +365,7 @@ export async function addAnnotationItem(item, meta = {}) {
     applyHostSummary(res.pending)
     return true
   } catch (error) {
-    if (seq === hydrateSeq) showToast('error', `同步批注失败：${error.message}`)
+    if (seq === hydrateSeq) showToast('error', tr('ui.toastSyncFail', { reason: error.message }))
     return false
   } finally {
     if (seq === hydrateSeq) setState({ syncing: false })
@@ -281,7 +374,7 @@ export async function addAnnotationItem(item, meta = {}) {
 
 export async function updateAnnotationComment(itemId, comment, meta = {}) {
   if (state.syncing || state.sending) {
-    showToast('info', '正在同步批注，请稍候重试')
+    showToast('info', tr('ui.toastSyncBusy'))
     return false
   }
   const seq = ++hydrateSeq
@@ -305,7 +398,7 @@ export async function updateAnnotationComment(itemId, comment, meta = {}) {
   } catch (error) {
     if (seq !== hydrateSeq) return false
     setState({ items: prevItems })
-    showToast('error', `更新失败：${error.message}`)
+    showToast('error', tr('ui.toastUpdateFail', { reason: error.message }))
     return false
   } finally {
     if (seq === hydrateSeq) setState({ syncing: false })
@@ -316,7 +409,8 @@ export async function deleteAnnotationItem(itemId) {
   if (state.syncing || state.sending) return
   const seq = ++hydrateSeq
   const prevItems = state.items
-  const nextItems = reindexItems(state.items.filter((item) => item.id !== itemId))
+  const removedIdx = prevItems.findIndex((item) => item.id === itemId)
+  const nextItems = reindexItems(prevItems.filter((item) => item.id !== itemId))
   setState({
     syncing: true,
     items: nextItems,
@@ -324,12 +418,49 @@ export async function deleteAnnotationItem(itemId) {
     composerOpen: nextItems.length === 0 ? false : state.composerOpen,
   })
   try {
-    const res = await removePendingItem(state.sessionId, itemId)
-    if (seq === hydrateSeq) applyHostSummary(res.pending)
+    // 删掉某条后若剩余条目的原始底图仍在内存缓存，立刻重绘对应场景的总览编号，避免总览图丢失
+    const { overview: overviewOpts } = captureOptions(state.settings)
+    const overviewUpdates = []
+    if (overviewOpts && nextItems.length > 0 && removedIdx >= 0) {
+      const affectedScenes = new Set()
+      const removedScene = prevItems[removedIdx]?.sceneKey
+      if (removedScene) affectedScenes.add(removedScene)
+      for (let i = removedIdx; i < nextItems.length; i += 1) {
+        if (nextItems[i]?.sceneKey) affectedScenes.add(nextItems[i].sceneKey)
+      }
+      for (const sceneKey of affectedScenes) {
+        const cached = rawSceneCache.get(sceneKey)
+        const sceneItems = nextItems.filter((item) => item.sceneKey === sceneKey)
+        if (!cached || sceneItems.length === 0) continue
+        const redrawn = await renderAnnotatedOverview(cached.dataUrl, cached.viewport, sceneItems, overviewOpts)
+        if (redrawn) {
+          overviewUpdates.push({
+            sceneKey,
+            pageUrl: cached.pageUrl,
+            pageTitle: cached.pageTitle,
+            dataUrl: redrawn,
+          })
+        }
+      }
+    }
+
+    if (overviewUpdates.length > 0) {
+      const res = await syncPendingBatch(state.sessionId, {
+        pageUrl: state.pageUrl,
+        pageTitle: state.pageTitle,
+        viewport: state.viewport,
+        overviewUpdates,
+        items: nextItems,
+      })
+      if (seq === hydrateSeq) applyHostSummary(res.pending)
+    } else {
+      const res = await removePendingItem(state.sessionId, itemId)
+      if (seq === hydrateSeq) applyHostSummary(res.pending)
+    }
   } catch (error) {
     if (seq !== hydrateSeq) return
     setState({ items: prevItems })
-    showToast('error', `删除失败：${error.message}`)
+    showToast('error', tr('ui.toastDeleteFail', { reason: error.message }))
   } finally {
     if (seq === hydrateSeq) setState({ syncing: false })
   }
@@ -341,23 +472,27 @@ export async function clearAllAnnotations() {
   const prevState = {
     items: state.items,
     overviewShot: state.overviewShot,
+    overviewShots: state.overviewShots,
     snapshotId: state.snapshotId,
   }
   setState({
     syncing: true,
     items: [],
     overviewShot: '',
+    overviewShots: [],
     snapshotId: '',
     sendError: '',
     drawerOpen: false,
     composerOpen: false,
+    composerAnchorRect: null,
   })
   try {
     await clearPendingBatch(state.sessionId)
+    rawSceneCache.clear()
   } catch (error) {
     if (seq !== hydrateSeq) return
     setState(prevState)
-    showToast('error', `清空失败：${error.message}`)
+    showToast('error', tr('ui.toastClearFail', { reason: error.message }))
   } finally {
     if (seq === hydrateSeq) setState({ syncing: false })
   }
@@ -398,6 +533,7 @@ export async function sendAllToAgent({ extraText = '' } = {}) {
   try {
     const res = await sendPendingBatch(sessionId, { snapshotId, extraText })
     if (seq !== hydrateSeq) return true
+    rawSceneCache.clear()
     setState({
       sending: false,
       receipt: { id: res.messageId, count: res.count, images: res.attachedImages },
@@ -405,15 +541,26 @@ export async function sendAllToAgent({ extraText = '' } = {}) {
       snapshotId: '',
       highlightItemId: null,
       overviewShot: '',
+      overviewShots: [],
       drawerOpen: false,
+      quickSettingsOpen: false,
       composerOpen: false,
+      composerAnchorRect: null,
       mode: 'browse',
     })
-    showToast('ok', `已提交 ${res.count} 条批注 · ${res.attachedImages} 张截图`)
+    if (res.skipReason === 'model_no_image') {
+      showToast('info', tr('ui.toastSentModelNoImage', { count: res.count }), 4000)
+    } else if (res.skipReason === 'scope_none') {
+      showToast('ok', tr('ui.toastSentNoImagesScope', { count: res.count }))
+    } else if (res.skipReason === 'limit_reached' && res.skippedImages > 0) {
+      showToast('info', tr('ui.toastSentLimited', { count: res.count, images: res.attachedImages, skipped: res.skippedImages }), 4000)
+    } else {
+      showToast('ok', tr('ui.toastSent', { count: res.count, images: res.attachedImages }))
+    }
     return true
   } catch (error) {
     if (seq !== hydrateSeq) return false
-    const reason = error.message || '发送失败'
+    const reason = error.message || tr('ui.toastSendFail')
     setState({ sending: false, sendError: reason })
     showToast('error', reason)
     if (error.stale) void hydrateFromHost(sessionId)

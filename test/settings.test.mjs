@@ -166,11 +166,11 @@ test('expanded settings control autoAttach, maxImages, contextDetail, and safe s
   assert.equal(msg.content.filter((b) => b.type === 'image').length, 2)
   assert.match(msg.content[0].text, /DOM 片段:/)
 
-  // 存储统计：已发送后的 4 张图均为闲置可清理；新建待发批次后再清理 orphan 不应删掉待发截图
+  // 存储统计：已写入附件库的 2 张图自动回收，剩余 2 张超上限未附带的图为闲置可清理；新建待发批次后再清理 orphan 不应删掉待发截图
   const nextPending = await h.request('/pending', batch)
   const statsBefore = (await h.request('/storage')).storage
-  assert.equal(statsBefore.shotFiles, 6)
-  assert.equal(statsBefore.orphanFiles, 4)
+  assert.equal(statsBefore.shotFiles, 4)
+  assert.equal(statsBefore.orphanFiles, 2)
   assert.equal(statsBefore.pendingItems, 1)
 
   assert.equal((await h.request('/storage/clear', { mode: 'orphan' }, 'guest')).status, 403)
@@ -178,7 +178,7 @@ test('expanded settings control autoAttach, maxImages, contextDetail, and safe s
 
   const cleanOrphan = await h.request('/storage/clear', { mode: 'orphan' })
   assert.equal(cleanOrphan.status, 200)
-  assert.equal(cleanOrphan.removedFiles, 4)
+  assert.equal(cleanOrphan.removedFiles, 2)
   assert.equal(cleanOrphan.storage.shotFiles, 2)
   assert.equal(cleanOrphan.storage.orphanFiles, 0)
   assert.ok(await h.host.store.readShot(nextPending.pending.overviewShot))

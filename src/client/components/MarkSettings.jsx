@@ -189,9 +189,9 @@ export function MarkSettings({
 
   const imagesOff = current.scope === 'none'
   const detailOff = current.scope === 'none' || current.scope === 'overview'
-  const qualityDisabled = loading || busy || imagesOff
-  const maxImagesDisabled = loading || busy || imagesOff
-  const highlightDisabled = loading || busy || detailOff
+  const qualityDisabled = loading || imagesOff
+  const maxImagesDisabled = loading || imagesOff
+  const highlightDisabled = loading || detailOff
   const isDefault = Object.keys(settingsDefaults).every((key) => current[key] === settingsDefaults[key])
   const errorMessage = typeof error === 'string' ? error.trim() : ''
   const storageErrorMessage = typeof storageError === 'string' ? storageError.trim() : ''
@@ -249,7 +249,7 @@ export function MarkSettings({
                   fields={current}
                   options={options.scope}
                   columns={2}
-                  disabled={busy || !canChange}
+                  disabled={loading || !canChange}
                   describedBy={scopeHintId}
                   onChange={onChange}
                 />
@@ -313,7 +313,7 @@ export function MarkSettings({
                 label={t('settings.autoAttach.label')}
                 description={t('settings.autoAttach.desc')}
                 checked={current.autoAttach}
-                disabled={busy || !canChange}
+                disabled={loading || !canChange}
                 onToggle={(nextVal) => onChange({ ...current, autoAttach: nextVal })}
               />
             </div>
@@ -327,7 +327,7 @@ export function MarkSettings({
                   fields={current}
                   options={options.contextDetail}
                   columns={3}
-                  disabled={busy || !canChange}
+                  disabled={loading || !canChange}
                   describedBy={contextDetailHintId}
                   onChange={onChange}
                 />
@@ -344,7 +344,7 @@ export function MarkSettings({
                   fields={current}
                   options={options.chatCardExpand}
                   columns={3}
-                  disabled={busy || !canChange}
+                  disabled={loading || !canChange}
                   describedBy={chatCardHintId}
                   onChange={onChange}
                 />
@@ -364,7 +364,7 @@ export function MarkSettings({
                   fields={current}
                   options={options.afterAdd}
                   columns={2}
-                  disabled={busy || !canChange}
+                  disabled={loading || !canChange}
                   describedBy={afterAddHintId}
                   onChange={onChange}
                 />
@@ -377,7 +377,7 @@ export function MarkSettings({
                 label={t('settings.showPinsAfterAdd.label')}
                 description={t('settings.showPinsAfterAdd.desc')}
                 checked={current.showPinsAfterAdd}
-                disabled={busy || !canChange}
+                disabled={loading || !canChange}
                 onToggle={(nextVal) => onChange({ ...current, showPinsAfterAdd: nextVal })}
               />
             </div>
@@ -387,7 +387,7 @@ export function MarkSettings({
                 label={t('settings.regionIncludeDom.label')}
                 description={t('settings.regionIncludeDom.desc')}
                 checked={current.regionIncludeDom}
-                disabled={busy || !canChange}
+                disabled={loading || !canChange}
                 onToggle={(nextVal) => onChange({ ...current, regionIncludeDom: nextVal })}
               />
             </div>
@@ -401,7 +401,7 @@ export function MarkSettings({
                   fields={current}
                   options={options.dockDefault}
                   columns={2}
-                  disabled={busy || !canChange}
+                  disabled={loading || !canChange}
                   describedBy={dockHintId}
                   onChange={onChange}
                 />

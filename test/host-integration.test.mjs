@@ -153,3 +153,87 @@ test('host router enforces fail-closed auth and delivers multimodal followup on 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('host router reports model_no_image and respects maxMessageImageBytes budget', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'dsh-browser-mark-limits-'))
+  const followups = []
+  let allowImage = false
+  let maxMessageImageBytes = 100
+
+  const mockAgent = {
+    id: 'session-lim',
+    model: { current: () => ({ provider: 'mock', model: 'text-only' }) },
+    followup(msg) {
+      followups.push(msg)
+    },
+  }
+  const mockCtx = {
+    get(key) {
+      if (key === 'agents') {
+        return { get: (id) => (id === 'session-lim' ? mockAgent : undefined), list: () => [mockAgent] }
+      }
+      if (key === 'llm') {
+        return {
+          async resolveModelInfo() {
+            return { inputModalities: allowImage ? ['text', 'image'] : ['text'] }
+          },
+        }
+      }
+      if (key === 'attachments') {
+        return {
+          imageLimits: { maxImagesPerMessage: 10, maxMessageImageBytes },
+          async saveImage(input) {
+            return { attachmentId: `att-${input.name}`, mediaType: input.mediaType, name: input.name }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+
+  const host = createBrowserMarkHost(mockCtx, { dataDir: dir })
+  const srv = await startTestServer(host.route.handler, true)
+  try {
+    // 1) 纯文本模型降级，返回 skipReason='model_no_image'
+    await fetch(`${srv.base}/pending`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'session-lim',
+        overviewDataUrl: TINY_PNG_DATA_URL,
+        items: [{ id: 't1', kind: 'element', comment: '纯文本测试', shotDataUrl: TINY_PNG_DATA_URL }],
+      }),
+    })
+    const resTextOnly = await (await fetch(`${srv.base}/send`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'session-lim' }),
+    })).json()
+    assert.equal(resTextOnly.attachedImages, 0)
+    assert.equal(resTextOnly.skipReason, 'model_no_image')
+    assert.match(followups.at(-1).content[0].text, /不支持图片输入/)
+
+    // 2) 开启图片能力但总字节上限仅够放 1 张（单张 TINY_PNG 约 68 bytes，2 张 136 bytes > 100 bytes）
+    allowImage = true
+    await fetch(`${srv.base}/pending`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'session-lim',
+        overviewDataUrl: TINY_PNG_DATA_URL,
+        items: [{ id: 't2', kind: 'element', comment: '体积限制测试', shotDataUrl: TINY_PNG_DATA_URL }],
+      }),
+    })
+    const resCapped = await (await fetch(`${srv.base}/send`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'session-lim' }),
+    })).json()
+    assert.equal(resCapped.attachedImages, 1)
+    assert.equal(resCapped.skippedImages, 1)
+    assert.equal(resCapped.skipReason, 'limit_reached')
+  } finally {
+    await srv.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

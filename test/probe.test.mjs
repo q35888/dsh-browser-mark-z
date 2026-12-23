@@ -196,3 +196,83 @@ test('hung webview executeJavaScript times out cleanly across all probe helpers'
   ])
   assert.deepEqual(results, [null, null, null])
 })
+
+test('probeElementAt converts host and guest coordinates accurately when webview is zoomed', async () => {
+  let receivedGuestPoint = null
+  const mockFrame = {
+    isConnected: true,
+    getZoomFactor: () => 0.8,
+    getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    executeJavaScript: async (script) => {
+      if (script.includes('window.__dshBrowserMarkProbeV2')) {
+        const m = /probeAt\((\d+),\s*(\d+),\s*(\d+)\)/.exec(script)
+        if (m) {
+          receivedGuestPoint = { x: Number(m[1]), y: Number(m[2]), depth: Number(m[3]) }
+          return {
+            ok: true,
+            value: {
+              tag: 'button',
+              selector: '#zoom-btn',
+              rect: { x: 100, y: 200, width: 100, height: 50 },
+              viewport: { width: 1000, height: 750 },
+              scrollX: 0,
+              scrollY: 120,
+            },
+          }
+        }
+      }
+      return { ok: false }
+    },
+  }
+
+  const res = await probeElementAt(mockFrame, 80, 160, 1)
+  assert.deepEqual(receivedGuestPoint, { x: 100, y: 200, depth: 1 })
+  assert.deepEqual(res.rect, { x: 80, y: 160, width: 80, height: 40 })
+  assert.equal(res.zoomFactor, 0.8)
+})
+
+test('probeElementsInRect scans full grid even when top rows have >10 small elements', () => {
+  const topIcons = Array.from({ length: 12 }, (_, idx) =>
+    createMockElement({
+      tag: 'span',
+      id: `icon-${idx}`,
+      text: '',
+      rect: { left: idx * 30, top: 10, width: 16, height: 16 },
+    }),
+  )
+  const bottomDialog = createMockElement({
+    tag: 'dialog',
+    id: 'lower-dialog',
+    attrs: { open: '', 'aria-label': '下半区弹窗' },
+    rect: { left: 40, top: 200, width: 320, height: 160 },
+    matchesFn: (sel) => sel.includes('dialog[open]'),
+  })
+  const bottomBtn = createMockElement({
+    tag: 'button',
+    id: 'lower-submit',
+    text: '立即提交',
+    rect: { left: 100, top: 280, width: 120, height: 36 },
+    parent: bottomDialog,
+  })
+  bottomDialog.children = [bottomBtn]
+
+  let iconIdx = 0
+  const result = runProbeInMockWindow(
+    buildProbeRegionScript({ x: 0, y: 0, width: 400, height: 360 }),
+    {
+      elementsAtPoint: (_x, y) => {
+        if (y < 180) {
+          const el = topIcons[iconIdx % topIcons.length]
+          iconIdx += 1
+          return [el]
+        }
+        return [bottomBtn, bottomDialog]
+      },
+      allElements: [...topIcons, bottomDialog, bottomBtn],
+    },
+  )
+
+  assert.ok(result)
+  assert.equal(result.inModal, true)
+  assert.equal(result.includedElements[0].selector, '#lower-submit')
+})

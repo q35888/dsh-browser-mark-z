@@ -1,18 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react'
+import { createFallbackTranslator } from '../core/uiLocale.js'
 import { probeElementsInRect } from '../core/webviewProbe.js'
 import { CommentPopover } from './CommentPopover.jsx'
 
 const MIN_SIZE = 20
-const HANDLES = [
-  { id: 'nw', label: '调整左上角' },
-  { id: 'n', label: '调整上边界' },
-  { id: 'ne', label: '调整右上角' },
-  { id: 'e', label: '调整右边界' },
-  { id: 'se', label: '调整右下角' },
-  { id: 's', label: '调整下边界' },
-  { id: 'sw', label: '调整左下角' },
-  { id: 'w', label: '调整左边界' },
-]
+const HANDLE_IDS = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
+const fallbackT = createFallbackTranslator('zh')
 
 function clampBox(box, vw, vh) {
   const maxW = Math.max(MIN_SIZE, vw)
@@ -32,6 +25,7 @@ function clampBox(box, vw, vh) {
  * 4) 有选框时通知父层隐藏底部工具栏让出空间，彻底杜绝遮挡。
  */
 export function RegionBoxLayer({
+  t = fallbackT,
   frame,
   viewport,
   defaultIncludeDom = true,
@@ -65,18 +59,18 @@ export function RegionBoxLayer({
     setBox((prev) => (prev ? clampBox(prev, vw, vh) : prev))
   }, [vw, vh])
 
-  // 选框稳定后探测框内元素与弹窗归属
+  // 选框稳定后探测框内元素与弹窗归属（附带宿主视口用于缩放换算）
   useEffect(() => {
     if (!box || dragState) return undefined
     const seq = ++probeSeqRef.current
     const timer = setTimeout(() => {
-      void probeElementsInRect(frame, box).then((info) => {
+      void probeElementsInRect(frame, box, { hostViewport: viewport }).then((info) => {
         if (probeSeqRef.current !== seq) return
         setProbeInfo(info)
       })
     }, 80)
     return () => clearTimeout(timer)
-  }, [box, dragState, frame])
+  }, [box, dragState, frame, viewport])
 
   const getLocalPoint = (clientX, clientY) => {
     const el = layerRef.current
@@ -219,6 +213,8 @@ export function RegionBoxLayer({
       includedElements: includeDom ? (probeInfo?.includedElements || []) : [],
       pageUrl: probeInfo?.pageUrl || '',
       pageTitle: probeInfo?.pageTitle || '',
+      scrollX: probeInfo?.scrollX || 0,
+      scrollY: probeInfo?.scrollY || 0,
     })
     if (added === false) return
     setBox(null)
@@ -237,7 +233,7 @@ export function RegionBoxLayer({
       {!box ? (
         <>
           <div className="bm-dim-full" />
-          <div className="bm-stage-hint">拖拽框选区域 · Esc 退出</div>
+          <div className="bm-stage-hint">{t('ui.regionHint')}</div>
         </>
       ) : (
         <>
@@ -276,7 +272,7 @@ export function RegionBoxLayer({
               onCancelMode()
             }}
           >
-            退出框选 (Esc)
+            {t('ui.exitRegion')}
           </button>
 
           {/* 8 手柄可调大小选框 */}
@@ -293,25 +289,29 @@ export function RegionBoxLayer({
             <div className={`bm-region-size${sizeInside ? ' is-inside' : ''}`}>
               {box.width} × {box.height}
             </div>
-            {HANDLES.map((h) => (
-              <div
-                key={h.id}
-                className={`bm-handle bm-handle-${h.id}`}
-                onPointerDown={(e) => startResize(h.id, e)}
-                role="button"
-                tabIndex={-1}
-                aria-label={h.label}
-                title={h.label}
-              />
-            ))}
+            {HANDLE_IDS.map((id) => {
+              const label = t(`ui.handle.${id}`)
+              return (
+                <div
+                  key={id}
+                  className={`bm-handle bm-handle-${id}`}
+                  onPointerDown={(e) => startResize(id, e)}
+                  role="button"
+                  tabIndex={-1}
+                  aria-label={label}
+                  title={label}
+                />
+              )
+            })}
           </div>
 
           {!dragState || dragState.kind !== 'draw' ? (
             <CommentPopover
+              t={t}
               kind="region"
               anchorRect={box}
               viewport={viewport}
-              title={`区域 ${box.width} × ${box.height} px`}
+              title={t('ui.regionTitleDim', { width: box.width, height: box.height })}
               tooltip={
                 probeInfo?.includedElements?.length > 0
                   ? probeInfo.includedElements.slice(0, 3).map((e) => e.selector || e.tag).join(', ')

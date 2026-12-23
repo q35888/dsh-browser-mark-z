@@ -37,7 +37,7 @@ export function createBrowserMarkHost(ctx, config = {}) {
     const batch = store.getPending(sessionId)
     if (!batch) return decision
 
-    const { content } = await buildBatchMessageContent(ctx, store, batch, '', agent, {
+    const { content, savedShotFilenames } = await buildBatchMessageContent(ctx, store, batch, '', agent, {
       maxImages: currentSettings.maxImages,
       contextDetail: currentSettings.contextDetail,
     })
@@ -47,7 +47,9 @@ export function createBrowserMarkHost(ctx, config = {}) {
       content,
     })
     // 附件落盘期间可能已直接发送、改过批注或收紧截图范围。
-    if (!store.isCurrent(sessionId, batch) || !store.commitPending(sessionId, batch.snapshotId)) return decision
+    if (!store.isCurrent(sessionId, batch) || !store.commitPending(sessionId, batch.snapshotId, { cleanupShots: savedShotFilenames })) {
+      return decision
+    }
     return {
       ...decision,
       messages: [...decision.messages, annotationMsg],
@@ -78,23 +80,34 @@ export function createBrowserMarkHost(ctx, config = {}) {
           return { kind: 'error', text: '页面批注：当前没有待发送的批注。' }
         }
         const currentSettings = settings.get()
-        const { content, attachedImages } = await buildBatchMessageContent(ctx, store, batch, rawInput, agent, {
-          maxImages: currentSettings.maxImages,
-          contextDetail: currentSettings.contextDetail,
-        })
+        const { content, attachedImages, skippedImages, skipReason, savedShotFilenames } = await buildBatchMessageContent(
+          ctx,
+          store,
+          batch,
+          rawInput,
+          agent,
+          {
+            maxImages: currentSettings.maxImages,
+            contextDetail: currentSettings.contextDetail,
+          },
+        )
         if (!store.isCurrent(sessionId, batch)) {
           return { kind: 'error', text: '批注已发送或有变动，请核对待发送列表。' }
         }
         agent.followup(
           createMarkUserMessage({
-            source: buildSourceMeta(batch, 'command'),
+            source: buildSourceMeta(batch, 'command', rawInput),
             content,
           }),
         )
-        store.commitPending(sessionId, batch.snapshotId)
+        store.commitPending(sessionId, batch.snapshotId, { cleanupShots: savedShotFilenames })
+        let note = ''
+        if (skipReason === 'model_no_image') note = '（当前模型不支持图片输入，已发送纯文本）'
+        else if (skipReason === 'scope_none') note = '（设置已关闭附图）'
+        else if (skipReason === 'limit_reached' && skippedImages > 0) note = `（超出单次上限，略过 ${skippedImages} 张）`
         return {
           kind: 'success',
-          text: `已提交 ${batch.items.length} 条页面批注，附图 ${attachedImages} 张。`,
+          text: `已提交 ${batch.items.length} 条页面批注，附图 ${attachedImages} 张。${note}`,
         }
       },
     })

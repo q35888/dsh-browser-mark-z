@@ -6,6 +6,7 @@ import { MarkSettingsIcon } from './components/MarkSettings.jsx'
 import { SettingsSection, settingsStatusLocale } from './components/SettingsSection.jsx'
 import { settingsLocale } from './core/settingsLocale.js'
 import { receiptLocale } from './core/receipts.js'
+import { uiLocale } from './core/uiLocale.js'
 import cssText from './styles/mark.css'
 import settingsCSS from './styles/settings.css'
 
@@ -32,8 +33,8 @@ function mountStyles() {
 export function apply(ctx) {
   ctx.effect(() => mountStyles())
   ctx.effect(() => ctx.locale.register(locale, {
-    zh: { ...settingsLocale.zh, ...settingsStatusLocale.zh, ...receiptLocale.zh },
-    en: { ...settingsLocale.en, ...settingsStatusLocale.en, ...receiptLocale.en },
+    zh: { ...settingsLocale.zh, ...settingsStatusLocale.zh, ...receiptLocale.zh, ...uiLocale.zh },
+    en: { ...settingsLocale.en, ...settingsStatusLocale.en, ...receiptLocale.en, ...uiLocale.en },
   }))
   const t = ctx.locale.bind(locale)
   ctx.slots.inject('settings.section', () => ctx.slots.register(
@@ -44,10 +45,10 @@ export function apply(ctx) {
     { name: 'settings.section.icon', id: PLUGIN_ID }, MarkSettingsIcon,
   ))
 
-  // 侧栏浏览器宿主叠加层 + 输入框预览浮卡
+  // 侧栏浏览器宿主叠加层 + 输入框预览浮卡 + 大图预览
   ctx.slots.inject('shell.overlay', () =>
     ctx.slots.register(
-      { name: 'shell.overlay', id: `${PLUGIN_ID}.overlay`, order: 24 },
+      { name: 'shell.overlay', id: `${PLUGIN_ID}.overlay`, order: 24, locale },
       BrowserMarkOverlay,
     ),
   )

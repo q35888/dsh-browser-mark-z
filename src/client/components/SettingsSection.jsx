@@ -20,8 +20,11 @@ export function SettingsSection({ t }) {
   const [storageError, setStorageError] = useState('')
   const [storageNotice, setStorageNotice] = useState('')
   const [storageNoticeTone, setStorageNoticeTone] = useState('info')
-  const sequence = useRef(0)
+  const mountedRef = useRef(true)
   const storageSeq = useRef(0)
+  const confirmedRef = useRef(null)
+  const queuedPatchRef = useRef(null)
+  const savingRef = useRef(false)
   const retryPatch = useRef(null)
   const savedTimer = useRef(null)
 
@@ -31,56 +34,111 @@ export function SettingsSection({ t }) {
     setStorageError('')
     try {
       const stats = await fetchStorageStats()
-      if (id === storageSeq.current) setStorage(stats)
+      if (mountedRef.current && id === storageSeq.current) setStorage(stats)
     } catch {
-      if (id === storageSeq.current) setStorageError('settings.storage.loadFailed')
+      if (mountedRef.current && id === storageSeq.current) setStorageError('settings.storage.loadFailed')
     } finally {
-      if (id === storageSeq.current) setStorageBusy(false)
+      if (mountedRef.current && id === storageSeq.current) setStorageBusy(false)
     }
   }, [])
 
-  const run = useCallback(async (patch) => {
-    const id = ++sequence.current
+  const loadInitial = useCallback(async () => {
     setBusy(true)
     setError('')
-    if (patch) setSaved(false)
     try {
-      const next = patch ? await saveMarkSettings(patch) : await fetchMarkSettings()
-      if (id !== sequence.current) return
+      const next = await fetchMarkSettings()
+      if (!mountedRef.current) return
+      confirmedRef.current = next
       retryPatch.current = null
       setValue(next)
-      applyLocalSettings(next, { fromInit: !patch })
-      if (patch) {
-        setSaved(true)
-        clearTimeout(savedTimer.current)
-        savedTimer.current = setTimeout(() => setSaved(false), 2400)
-      }
+      applyLocalSettings(next, { fromInit: true })
     } catch (reason) {
-      if (id !== sequence.current) return
-      retryPatch.current = patch
-      setError(reason.status === 403 ? 'notOwner' : patch ? 'saveFailed' : 'loadFailed')
+      if (!mountedRef.current) return
+      retryPatch.current = null
+      setError(reason.status === 403 ? 'notOwner' : 'loadFailed')
     } finally {
-      if (id === sequence.current) setBusy(false)
+      if (mountedRef.current) setBusy(false)
+    }
+  }, [])
+
+  // 顺序消费待保存的乐观改动，连续点击多个开关时合并下发、绝不吞掉点击
+  const flushSaveQueue = useCallback(async () => {
+    if (savingRef.current) return
+    savingRef.current = true
+    setBusy(true)
+    try {
+      while (queuedPatchRef.current && mountedRef.current) {
+        const patch = queuedPatchRef.current
+        queuedPatchRef.current = null
+        setError('')
+        setSaved(false)
+        try {
+          const next = await saveMarkSettings(patch)
+          if (!mountedRef.current) return
+          confirmedRef.current = next
+          retryPatch.current = null
+          // 若队列里还有新改动，保留乐观视图等下一轮落盘后再同步
+          if (!queuedPatchRef.current) {
+            setValue(next)
+            applyLocalSettings(next, { fromInit: false })
+            setSaved(true)
+            clearTimeout(savedTimer.current)
+            savedTimer.current = setTimeout(() => setSaved(false), 2400)
+          }
+        } catch (reason) {
+          if (!mountedRef.current) return
+          retryPatch.current = patch
+          queuedPatchRef.current = null
+          if (confirmedRef.current) {
+            setValue(confirmedRef.current)
+            applyLocalSettings(confirmedRef.current, { fromInit: false })
+          }
+          setError(reason.status === 403 ? 'notOwner' : 'saveFailed')
+          break
+        }
+      }
+    } finally {
+      savingRef.current = false
+      if (mountedRef.current) setBusy(false)
     }
   }, [])
 
   useEffect(() => {
-    void run(null)
+    mountedRef.current = true
+    void loadInitial()
     void refreshStorage()
     return () => {
-      sequence.current++
+      mountedRef.current = false
       storageSeq.current++
       clearTimeout(savedTimer.current)
     }
-  }, [run, refreshStorage])
+  }, [loadInitial, refreshStorage])
 
   function change(next) {
-    if (busy || !value) return
+    if (!value) return
     const patch = {}
     for (const key of SETTINGS_KEYS) {
       if (key in next && next[key] !== value[key]) patch[key] = next[key]
     }
-    if (Object.keys(patch).length) void run(patch)
+    if (Object.keys(patch).length === 0) return
+    const optimistic = { ...value, ...patch }
+    setValue(optimistic)
+    applyLocalSettings(optimistic, { fromInit: false })
+    queuedPatchRef.current = { ...(queuedPatchRef.current || {}), ...patch }
+    void flushSaveQueue()
+  }
+
+  function handleRetry() {
+    if (retryPatch.current) {
+      const patch = retryPatch.current
+      if (confirmedRef.current) {
+        setValue({ ...confirmedRef.current, ...patch })
+      }
+      queuedPatchRef.current = { ...(queuedPatchRef.current || {}), ...patch }
+      void flushSaveQueue()
+    } else {
+      void loadInitial()
+    }
   }
 
   async function handleClearStorage(mode) {
@@ -91,7 +149,7 @@ export function SettingsSection({ t }) {
     setStorageNoticeTone('info')
     try {
       const res = await clearStorageShots(mode)
-      if (id !== storageSeq.current) return
+      if (!mountedRef.current || id !== storageSeq.current) return
       setStorageError('')
       if (res.storage) setStorage(res.storage)
       if (res.removedFiles > 0) {
@@ -100,11 +158,11 @@ export function SettingsSection({ t }) {
         setStorageNotice(t('settings.storage.nothingToClear'))
       }
     } catch (reason) {
-      if (id !== storageSeq.current) return
+      if (!mountedRef.current || id !== storageSeq.current) return
       setStorageNoticeTone('error')
       setStorageNotice(reason.status === 403 ? t('settings.storage.notOwner') : t('settings.storage.clearFailed'))
     } finally {
-      if (id === storageSeq.current) setStorageBusy(false)
+      if (mountedRef.current && id === storageSeq.current) setStorageBusy(false)
     }
   }
 
@@ -122,7 +180,7 @@ export function SettingsSection({ t }) {
       storageNotice={storageNotice}
       storageNoticeTone={storageNoticeTone}
       onChange={change}
-      onRetry={() => void run(retryPatch.current)}
+      onRetry={handleRetry}
       onRefreshStorage={() => void refreshStorage()}
       onClearStorage={(mode) => void handleClearStorage(mode)}
     />

@@ -79,7 +79,10 @@ export function outputSize(sourceWidth, sourceHeight, maxEdge) {
   }
 }
 
-// 保留添加批注那一刻的画面；提交时网页可能已滚动或切换弹窗。
+/**
+ * 保留添加批注那一刻的画面；总览图只绘制与当前新增条目处于同一场景（同页/同屏/同弹窗）的批注，
+ * 避免滚屏或切页后把旧坐标错画到新画面上。
+ */
 export async function captureAnnotation(frame, viewport, items, settings, options = {}) {
   const { detail, overview } = captureOptions(settings)
   const item = items[items.length - 1]
@@ -87,6 +90,11 @@ export async function captureAnnotation(frame, viewport, items, settings, option
   if (!viewport || !item || (!detail && !overview)) return result
   const captured = await captureWebviewViewport(frame, { timeoutMs: options.captureTimeoutMs })
   if (!captured?.dataUrl) return result
+  if (typeof options.onRawCaptured === 'function') {
+    try {
+      options.onRawCaptured(captured.dataUrl)
+    } catch {}
+  }
   if (detail) {
     result.shotDataUrl = await cropTargetFromViewport(captured.dataUrl, viewport, item.rect, {
       ...detail,
@@ -96,7 +104,11 @@ export async function captureAnnotation(frame, viewport, items, settings, option
     })
   }
   if (overview) {
-    result.overviewDataUrl = await renderAnnotatedOverview(captured.dataUrl, viewport, items, {
+    const activeSceneKey = item.sceneKey || ''
+    const sameSceneItems = activeSceneKey
+      ? items.filter((entry) => !entry.sceneKey || entry.sceneKey === activeSceneKey)
+      : items
+    result.overviewDataUrl = await renderAnnotatedOverview(captured.dataUrl, viewport, sameSceneItems, {
       ...overview,
       decodeTimeoutMs: options.decodeTimeoutMs,
     })
@@ -197,7 +209,7 @@ export async function cropTargetFromViewport(viewportDataUrl, viewportSize, targ
 }
 
 /**
- * 将所有批注的框与编号角标绘制到总览视口截图上，方便 Agent 一眼定位每一处评价。
+ * 将同一视口内的批注框与编号角标绘制到总览视口截图上，自动跳过已滚出当前可视区的条目。
  */
 export async function renderAnnotatedOverview(viewportDataUrl, viewportSize, items, options = {}) {
   if (!viewportDataUrl || !viewportSize) return ''
@@ -220,6 +232,15 @@ export async function renderAnnotatedOverview(viewportDataUrl, viewportSize, ite
 
     for (const item of items || []) {
       if (!item?.rect) continue
+      // 跳过完全滚出当前可视区的框，避免编号角标被夹紧贴边造成误导
+      if (
+        item.rect.x + item.rect.width <= 0 ||
+        item.rect.y + item.rect.height <= 0 ||
+        item.rect.x >= vw ||
+        item.rect.y >= vh
+      ) {
+        continue
+      }
       const rx = item.rect.x * sx
       const ry = item.rect.y * sy
       const rw = Math.max(2, item.rect.width * sx)
