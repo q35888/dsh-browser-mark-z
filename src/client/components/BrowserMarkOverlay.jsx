@@ -100,6 +100,7 @@ export function BrowserMarkOverlay() {
   const hoverNextPointRef = useRef(null)
   const captureLayerRef = useRef(null)
   const frameRef = useRef(null)
+  const commitSeqRef = useRef(0)
   frameRef.current = frameState.frame
 
   // 启动时加载一次宿主保存的批注偏好，初始化默认工具栏形态与标记可见性
@@ -214,6 +215,7 @@ export function BrowserMarkOverlay() {
 
   // 切换标签页或页面 URL 跳转时清理旧页面上的悬停与锁定态
   useEffect(() => {
+    commitSeqRef.current += 1
     setHoverTarget(null)
     setPickedTarget(null)
     setEditingPin(null)
@@ -222,10 +224,12 @@ export function BrowserMarkOverlay() {
   // 切换模式时清理临时拾取状态
   useEffect(() => {
     if (store.mode !== 'pick') {
+      commitSeqRef.current += 1
       setHoverTarget(null)
       setPickedTarget(null)
     }
     if (store.mode !== 'region') {
+      commitSeqRef.current += 1
       setRegionHasBox(false)
     }
     if (store.mode !== 'browse') {
@@ -248,6 +252,7 @@ export function BrowserMarkOverlay() {
           return
         }
         if (pickedTarget) {
+          commitSeqRef.current += 1
           setPickedTarget(null)
           return
         }
@@ -348,49 +353,59 @@ export function BrowserMarkOverlay() {
   }
 
   const captureAndCommit = async (itemBase, meta = {}) => {
-    const frame = frameState.frame
-    const viewport = frameState.rect
-      ? { width: frameState.rect.width, height: frameState.rect.height }
-      : null
-    const frameMeta = getFrameMeta(frame)
-    const id = `bm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
-    const { sessionId, items, snapshotId } = getMarkState()
-    const nextIndex = items.length + 1
-    const settings = await fetchMarkSettings().catch(() => null)
-    if (!settings) {
-      showToast('error', '暂时读不到截图设置，请重试')
+    const commitId = ++commitSeqRef.current
+    try {
+      const frame = frameState.frame
+      const viewport = frameState.rect
+        ? { width: frameState.rect.width, height: frameState.rect.height }
+        : null
+      const frameMeta = getFrameMeta(frame)
+      const id = `bm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+      const { sessionId, items, snapshotId } = getMarkState()
+      const nextIndex = items.length + 1
+      const settings = await fetchMarkSettings({ timeoutMs: 6000 }).catch(() => null)
+      if (commitId !== commitSeqRef.current) return false
+      if (!settings) {
+        showToast('error', '暂时读不到截图设置，请重试')
+        return false
+      }
+      applyLocalSettings(settings)
+      const previewItems = [...items, { ...itemBase, id, index: nextIndex }]
+      const { shotDataUrl, overviewDataUrl } = await captureAnnotation(frame, viewport, previewItems, settings)
+      if (commitId !== commitSeqRef.current) return false
+      const current = getMarkState()
+      if (current.sessionId !== sessionId || current.snapshotId !== snapshotId || frame !== frameRef.current || getFrameMeta(frame).url !== frameMeta.url) {
+        showToast('info', '页面、会话或批注已变化，请重新确认')
+        return false
+      }
+      const added = await addAnnotationItem(
+        {
+          ...itemBase,
+          id,
+          index: nextIndex,
+          shotDataUrl,
+          createdAt: Date.now(),
+        },
+        {
+          pageUrl: meta.pageUrl || frameMeta.url,
+          pageTitle: meta.pageTitle || frameMeta.title,
+          viewport,
+          overviewDataUrl,
+        },
+      )
+      if (!added || commitId !== commitSeqRef.current) return false
+      applyAfterAddBehavior(settings)
+      const missing = (['both', 'detail'].includes(settings.scope) && !shotDataUrl) ||
+        (['both', 'overview'].includes(settings.scope) && !overviewDataUrl)
+      if (missing) showToast('info', `已添加 #${nextIndex} 批注，部分截图未获取`)
+      else showToast('ok', `已添加 #${nextIndex} ${itemBase.kind === 'region' ? '框选' : '选块'}批注`)
+      return true
+    } catch (error) {
+      if (commitId === commitSeqRef.current) {
+        showToast('error', `保存批注失败：${error?.message || '请重试'}`)
+      }
       return false
     }
-    applyLocalSettings(settings)
-    const previewItems = [...items, { ...itemBase, id, index: nextIndex }]
-    const { shotDataUrl, overviewDataUrl } = await captureAnnotation(frame, viewport, previewItems, settings)
-    const current = getMarkState()
-    if (current.sessionId !== sessionId || current.snapshotId !== snapshotId || frame !== frameRef.current || getFrameMeta(frame).url !== frameMeta.url) {
-      showToast('info', '页面、会话或批注已变化，请重新确认')
-      return false
-    }
-    const added = await addAnnotationItem(
-      {
-        ...itemBase,
-        id,
-        index: nextIndex,
-        shotDataUrl,
-        createdAt: Date.now(),
-      },
-      {
-        pageUrl: meta.pageUrl || frameMeta.url,
-        pageTitle: meta.pageTitle || frameMeta.title,
-        viewport,
-        overviewDataUrl,
-      },
-    )
-    if (!added) return false
-    applyAfterAddBehavior(settings)
-    const missing = (['both', 'detail'].includes(settings.scope) && !shotDataUrl) ||
-      (['both', 'overview'].includes(settings.scope) && !overviewDataUrl)
-    if (missing) showToast('info', `已添加 #${nextIndex} 批注，部分截图未获取`)
-    else showToast('ok', `已添加 #${nextIndex} ${itemBase.kind === 'region' ? '框选' : '选块'}批注`)
-    return true
   }
 
   const handleConfirmElement = async (comment) => {
@@ -561,7 +576,10 @@ export function BrowserMarkOverlay() {
                   maxAncestorDepth={pickedTarget.maxAncestorDepth || 0}
                   reserveBottomPx={62}
                   onStepAncestor={handleStepAncestor}
-                  onCancel={() => setPickedTarget(null)}
+                  onCancel={() => {
+                    commitSeqRef.current += 1
+                    setPickedTarget(null)
+                  }}
                   onSubmit={handleConfirmElement}
                 />
               ) : null}

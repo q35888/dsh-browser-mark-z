@@ -4,6 +4,9 @@ import {
   buildBatchRectsScript,
   buildProbeAtScript,
   buildProbeRegionScript,
+  probeBatchElementRects,
+  probeElementAt,
+  probeElementsInRect,
 } from '../src/client/core/webviewProbe.js'
 
 function createMockElement({
@@ -176,4 +179,20 @@ test('probeElementsInRect prioritizes modal elements inside region box', () => {
   assert.equal(result.modalLabel, '编辑表单')
   assert.equal(result.includedElements[0].selector, '#title-input')
   assert.equal(result.includedElements[0].inModal, true)
+})
+
+test('hung webview executeJavaScript times out cleanly across all probe helpers', async () => {
+  const hungFrame = {
+    isConnected: true,
+    executeJavaScript: () => new Promise(() => {}),
+  }
+  const results = await Promise.race([
+    Promise.all([
+      probeElementAt(hungFrame, 20, 30, 0, { timeoutMs: 40 }),
+      probeElementsInRect(hungFrame, { x: 0, y: 0, width: 100, height: 100 }, { timeoutMs: 40 }),
+      probeBatchElementRects(hungFrame, [{ id: 'p1', kind: 'element', selector: '.btn' }], { timeoutMs: 40 }),
+    ]),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('probe hung')), 500)),
+  ])
+  assert.deepEqual(results, [null, null, null])
 })

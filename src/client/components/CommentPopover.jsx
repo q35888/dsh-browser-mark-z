@@ -130,12 +130,19 @@ export function CommentPopover({
     setBusy(true)
     try {
       await onSubmit(comment.trim())
+    } catch {
+      // 由上层统一提示错误，确保按钮状态能从“保存中…”可靠恢复。
     } finally {
       setBusy(false)
     }
   }
 
   const requestCancel = () => {
+    if (busy) {
+      setConfirmDiscard(false)
+      onCancel()
+      return
+    }
     const dirty = comment.trim() !== '' && comment.trim() !== initialComment.trim()
     if (dirty && !confirmDiscard) {
       setConfirmDiscard(true)
@@ -240,7 +247,7 @@ export function CommentPopover({
           {confirmDiscard ? <span className="bm-discard-tip">再点取消将放弃文字</span> : null}
         </div>
         <div className="bm-popover-foot-right">
-          <button type="button" className="bm-btn ghost sm" onClick={requestCancel} disabled={busy}>
+          <button type="button" className="bm-btn ghost sm" onClick={requestCancel}>
             {confirmDiscard ? '确认放弃' : '取消'}
           </button>
           <button type="button" className="bm-btn primary sm" onClick={() => void handleConfirm()} disabled={busy}>

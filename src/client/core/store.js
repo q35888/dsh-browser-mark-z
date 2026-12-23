@@ -227,7 +227,7 @@ export async function hydrateFromHost(sessionId = state.sessionId) {
   if (state.syncing || state.sending) return
   const seq = ++hydrateSeq
   try {
-    const res = await fetchPendingState(sessionId)
+    const res = await fetchPendingState(sessionId, { timeoutMs: 6000 })
     if (seq !== hydrateSeq) return
     if (sessionId && state.sessionId && sessionId !== state.sessionId) return
     applyHostSummary(res.pending)
@@ -241,7 +241,10 @@ function reindexItems(items) {
 }
 
 export async function addAnnotationItem(item, meta = {}) {
-  if (state.syncing || state.sending) return false
+  if (state.syncing || state.sending) {
+    showToast('info', '正在处理上一条批注，请稍候重试')
+    return false
+  }
   if (state.items.length >= MAX_ANNOTATIONS) {
     showToast('info', `每次最多添加 ${MAX_ANNOTATIONS} 条，请先发送这一批`)
     return false
@@ -254,13 +257,17 @@ export async function addAnnotationItem(item, meta = {}) {
   setState({ syncing: true, sendError: '' })
 
   try {
-    const res = await syncPendingBatch(state.sessionId, {
-      pageUrl,
-      pageTitle,
-      viewport,
-      overviewDataUrl: meta.overviewDataUrl || '',
-      items: nextItems,
-    })
+    const res = await syncPendingBatch(
+      state.sessionId,
+      {
+        pageUrl,
+        pageTitle,
+        viewport,
+        overviewDataUrl: meta.overviewDataUrl || '',
+        items: nextItems,
+      },
+      meta.timeoutMs !== undefined ? { timeoutMs: meta.timeoutMs } : undefined,
+    )
     if (seq !== hydrateSeq || !res.pending) return false
     applyHostSummary(res.pending)
     return true
@@ -273,7 +280,10 @@ export async function addAnnotationItem(item, meta = {}) {
 }
 
 export async function updateAnnotationComment(itemId, comment, meta = {}) {
-  if (state.syncing || state.sending) return false
+  if (state.syncing || state.sending) {
+    showToast('info', '正在同步批注，请稍候重试')
+    return false
+  }
   const seq = ++hydrateSeq
   const prevItems = state.items
   const nextItems = reindexItems(

@@ -30,3 +30,57 @@ test('no screenshot mode never calls Electron, including when the preference is 
   assert.equal(captureOptions({quality:'balanced',scope:'both',highlightShot:true}).detail.highlight, true)
   assert.equal(captureOptions({quality:'balanced',scope:'both',highlightShot:false}).detail.highlight, false)
 })
+
+test('hung Electron capturePage times out cleanly instead of blocking annotation save forever', async () => {
+  const hungFrame = {
+    isConnected: true,
+    capturePage: () => new Promise(() => {}),
+  }
+  const started = Date.now()
+  const shots = await Promise.race([
+    capture.captureAnnotation(
+      hungFrame,
+      { width: 800, height: 600 },
+      [{ id: 'b1', kind: 'element', rect: { x: 10, y: 10, width: 100, height: 40 } }],
+      { quality: 'balanced', scope: 'both' },
+      { captureTimeoutMs: 40 },
+    ),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('captureAnnotation hung')), 500)),
+  ])
+  assert.deepEqual(shots, { shotDataUrl: '', overviewDataUrl: '' })
+  assert.ok(Date.now() - started < 450)
+})
+
+test('detached webview frame skips capturePage and returns null immediately', async () => {
+  let calls = 0
+  const detached = {
+    isConnected: false,
+    capturePage: () => {
+      calls += 1
+      return new Promise(() => {})
+    },
+  }
+  const res = await capture.captureWebviewViewport(detached, { timeoutMs: 40 })
+  assert.equal(res, null)
+  assert.equal(calls, 0)
+})
+
+test('hung image decode times out cleanly in cropTargetFromViewport and renderAnnotatedOverview', async (t) => {
+  const prevImage = globalThis.Image
+  globalThis.Image = class HungImage {
+    set src(_v) {}
+  }
+  t.after(() => {
+    globalThis.Image = prevImage
+  })
+  const crop = await Promise.race([
+    capture.cropTargetFromViewport('data:image/png;base64,AAAA', { width: 400, height: 300 }, { x: 0, y: 0, width: 50, height: 50 }, { decodeTimeoutMs: 40 }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('crop hung')), 500)),
+  ])
+  const overview = await Promise.race([
+    capture.renderAnnotatedOverview('data:image/png;base64,AAAA', { width: 400, height: 300 }, [], { decodeTimeoutMs: 40 }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('overview hung')), 500)),
+  ])
+  assert.equal(crop, '')
+  assert.equal(overview, '')
+})

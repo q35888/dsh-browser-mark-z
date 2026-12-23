@@ -4,6 +4,8 @@
  * 从而天然免疫 <dialog>.showModal() Top Layer、::backdrop 虚化、inert、pointer-events: none 与焦点陷阱。
  */
 
+const DEFAULT_PROBE_TIMEOUT_MS = 3000
+
 const SHARED_DOM_HELPERS = `
   const MODAL_SELECTOR = [
     'dialog[open]',
@@ -385,15 +387,31 @@ export function buildBatchRectsScript(items) {
   })()`
 }
 
-export async function probeElementAt(frame, x, y, ancestorDepth = 0) {
-  if (!frame) return null
+async function executeWebviewScript(frame, script, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS) {
+  if (!frame || frame.isConnected === false || typeof frame.executeJavaScript !== 'function') return null
+  const limit = Number(timeoutMs)
+  let timer = null
+  try {
+    const execPromise = Promise.resolve().then(() => frame.executeJavaScript(script, false))
+    if (!Number.isFinite(limit) || limit <= 0) return await execPromise
+    return await Promise.race([
+      execPromise,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), limit)
+      }),
+    ])
+  } catch {
+    return null
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+export async function probeElementAt(frame, x, y, ancestorDepth = 0, options = {}) {
+  if (!frame || frame.isConnected === false) return null
   const script = buildProbeAtScript(x, y, ancestorDepth)
   if (typeof frame.executeJavaScript === 'function') {
-    try {
-      return await frame.executeJavaScript(script, false)
-    } catch {
-      return null
-    }
+    return executeWebviewScript(frame, script, options.timeoutMs)
   }
   // Web 模式同源 iframe 兜底
   try {
@@ -407,15 +425,11 @@ export async function probeElementAt(frame, x, y, ancestorDepth = 0) {
   return null
 }
 
-export async function probeElementsInRect(frame, rect) {
-  if (!frame || !rect) return null
+export async function probeElementsInRect(frame, rect, options = {}) {
+  if (!frame || frame.isConnected === false || !rect) return null
   const script = buildProbeRegionScript(rect)
   if (typeof frame.executeJavaScript === 'function') {
-    try {
-      return await frame.executeJavaScript(script, false)
-    } catch {
-      return null
-    }
+    return executeWebviewScript(frame, script, options.timeoutMs)
   }
   try {
     const win = frame.contentWindow
@@ -428,15 +442,11 @@ export async function probeElementsInRect(frame, rect) {
   return null
 }
 
-export async function probeBatchElementRects(frame, items) {
+export async function probeBatchElementRects(frame, items, options = {}) {
   const script = buildBatchRectsScript(items)
-  if (!frame || !script) return null
+  if (!frame || frame.isConnected === false || !script) return null
   if (typeof frame.executeJavaScript === 'function') {
-    try {
-      return await frame.executeJavaScript(script, false)
-    } catch {
-      return null
-    }
+    return executeWebviewScript(frame, script, options.timeoutMs)
   }
   return null
 }
