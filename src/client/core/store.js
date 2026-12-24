@@ -408,6 +408,41 @@ export async function updateAnnotationComment(itemId, comment, meta = {}) {
   }
 }
 
+export async function recaptureAnnotationItem(itemId, { shotDataUrl = '', overviewDataUrl = '', overviewSceneKey = '', pageUrl = '', pageTitle = '', viewport = null } = {}) {
+  if (state.syncing || state.sending) {
+    showToast('info', tr('ui.toastSyncBusy'))
+    return false
+  }
+  if (!shotDataUrl && !overviewDataUrl) return false
+  const seq = ++hydrateSeq
+  const prevItems = state.items
+  const nextItems = reindexItems(
+    state.items.map((item) => (item.id === itemId && shotDataUrl ? { ...item, shotDataUrl } : item)),
+  )
+  setState({ syncing: true, sendError: '' })
+  try {
+    const res = await syncPendingBatch(state.sessionId, {
+      pageUrl: pageUrl || state.pageUrl,
+      pageTitle: pageTitle || state.pageTitle,
+      viewport: viewport || state.viewport,
+      overviewDataUrl,
+      overviewSceneKey,
+      overviewShot: state.overviewShot,
+      items: nextItems,
+    })
+    if (seq !== hydrateSeq) return false
+    applyHostSummary(res.pending)
+    return true
+  } catch (error) {
+    if (seq !== hydrateSeq) return false
+    setState({ items: prevItems })
+    showToast('error', tr('ui.toastSyncFail', { reason: error.message }))
+    return false
+  } finally {
+    if (seq === hydrateSeq) setState({ syncing: false })
+  }
+}
+
 export async function deleteAnnotationItem(itemId) {
   if (state.syncing || state.sending) return
   const seq = ++hydrateSeq

@@ -84,3 +84,92 @@ test('hung image decode times out cleanly in cropTargetFromViewport and renderAn
   assert.equal(crop, '')
   assert.equal(overview, '')
 })
+
+test('captureWebviewViewport prefers nativeImg.toJPEG over lossless PNG toDataURL', async () => {
+  let jpegCalled = 0
+  let pngCalled = 0
+  const frame = {
+    isConnected: true,
+    capturePage: async () => ({
+      isEmpty: () => false,
+      toJPEG: (q) => {
+        jpegCalled += 1
+        assert.equal(q, 92)
+        return new Uint8Array([0xff, 0xd8, 0xff, 0xd9])
+      },
+      toDataURL: () => {
+        pngCalled += 1
+        return 'data:image/png;base64,AAAA'
+      },
+      getSize: () => ({ width: 1200, height: 800 }),
+    }),
+  }
+  const res = await capture.captureWebviewViewport(frame)
+  assert.ok(res)
+  assert.equal(jpegCalled, 1)
+  assert.equal(pngCalled, 0)
+  assert.ok(res.dataUrl.startsWith('data:image/jpeg;base64,'))
+  assert.equal(res.pixelWidth, 1200)
+})
+
+test('captureWebviewViewport wakes compositor and retries when first capture returns empty frame', async () => {
+  let captureCalls = 0
+  let wakeCalls = 0
+  let seenRect = null
+  const frame = {
+    isConnected: true,
+    executeJavaScript: async () => {
+      wakeCalls += 1
+      return true
+    },
+    capturePage: async (rect) => {
+      captureCalls += 1
+      if (captureCalls === 1) {
+        return { isEmpty: () => true, toDataURL: () => '' }
+      }
+      seenRect = rect
+      return {
+        isEmpty: () => false,
+        toDataURL: () => 'data:image/jpeg;base64,/9j/2w==',
+        getSize: () => ({ width: 1344, height: 974 }),
+      }
+    },
+  }
+  const res = await capture.captureWebviewViewport(frame, { viewport: { width: 1344, height: 974 } })
+  assert.ok(res)
+  assert.equal(captureCalls, 2)
+  assert.equal(wakeCalls, 1)
+  assert.deepEqual(seenRect, { x: 0, y: 0, width: 1344, height: 974 })
+})
+
+test('captureAnnotation reuses prefetchedCapture without calling capturePage and reports structured failure reasons', async () => {
+  let captureCalls = 0
+  const frame = {
+    isConnected: true,
+    capturePage: async () => {
+      captureCalls += 1
+      return { isEmpty: () => true }
+    },
+  }
+  let failureReason = ''
+  const shots = await capture.captureAnnotation(
+    frame,
+    { width: 800, height: 600 },
+    [{ id: 'b1', kind: 'region', rect: { x: 10, y: 10, width: 100, height: 50 } }],
+    { quality: 'balanced', scope: 'both' },
+    {
+      prefetchedCapture: Promise.resolve({ dataUrl: 'data:image/jpeg;base64,AAAA', pixelWidth: 800, pixelHeight: 600 }),
+      decodeTimeoutMs: 40,
+      onCaptureFailure: (r) => { failureReason = r },
+    },
+  )
+  // Node 环境下没有 DOM Image，但确认跳过了 frame.capturePage 并通过回调上报 decode_failed
+  assert.equal(captureCalls, 0)
+  assert.deepEqual(shots, { shotDataUrl: '', overviewDataUrl: '' })
+  assert.equal(failureReason, 'decode_failed')
+
+  let apiReason = ''
+  const noApi = await capture.captureWebviewViewport({ isConnected: true }, { onFailure: (r) => { apiReason = r } })
+  assert.equal(noApi, null)
+  assert.equal(apiReason, 'no_capture_api')
+})

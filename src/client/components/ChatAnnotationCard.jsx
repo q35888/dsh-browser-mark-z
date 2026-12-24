@@ -230,7 +230,7 @@ export function ChatAnnotationCard({ node, loadImage, t }) {
     return Boolean(detail || (item.shot && !data.attachments?.length && data.attachedImages))
   })
   const isSingleFeatured = items.length === 1 && hasAnyDetailShot
-  const gridColsClass = isSingleFeatured
+  const gridColsClass = items.length === 1
     ? 'is-single'
     : items.length === 2
       ? 'is-two'

@@ -1,7 +1,10 @@
 import { captureOptions } from '#shared/settings.js'
 
-const DEFAULT_CAPTURE_TIMEOUT_MS = 4500
+const DEFAULT_CAPTURE_TIMEOUT_MS = 5000
 const DEFAULT_DECODE_TIMEOUT_MS = 4000
+const DEFAULT_WAKE_AFTER_MS = 350
+const DEFAULT_WAKE_TIMEOUT_MS = 450
+const RAW_JPEG_QUALITY = 92
 
 /**
  * 基于 Electron webview.capturePage() 的无闪烁、Retina DPI 无关截图与标注合成引擎。
@@ -33,6 +36,70 @@ function withTimeout(promise, timeoutMs, label) {
       },
     )
   })
+}
+
+/**
+ * 将 Electron NativeImage 字节转为 base64，优先走原生 C++ JPEG 编码以避开 5MP 无损 PNG 阻塞主线程。
+ */
+function bytesToBase64(bytes) {
+  if (!bytes || bytes.length === 0) return ''
+  if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+    return Buffer.from(bytes).toString('base64')
+  }
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let i = 0; i < view.length; i += chunkSize) {
+    binary += String.fromCharCode(...view.subarray(i, i + chunkSize))
+  }
+  return typeof btoa === 'function' ? btoa(binary) : ''
+}
+
+function nativeImageToDataUrl(nativeImg) {
+  if (!nativeImg) return ''
+  if (typeof nativeImg.toJPEG === 'function') {
+    try {
+      const jpegBytes = nativeImg.toJPEG(RAW_JPEG_QUALITY)
+      if (jpegBytes && jpegBytes.length > 0) {
+        const b64 = bytesToBase64(jpegBytes)
+        if (b64) return `data:image/jpeg;base64,${b64}`
+      }
+    } catch {
+      // 回退到 toDataURL
+    }
+  }
+  if (typeof nativeImg.toDataURL === 'function') {
+    try {
+      return nativeImg.toDataURL() || ''
+    } catch {
+      return ''
+    }
+  }
+  return ''
+}
+
+// 在静止的 Electron webview 中触发一帧不可见合成提交，解除 Chromium Viz CopyOutputRequest 久等。
+const WAKE_COMPOSITOR_SCRIPT = `(() => new Promise((resolve) => {
+  try {
+    const el = document.createElement('div');
+    el.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0.001;pointer-events:none;z-index:-1;transform:translateZ(0);';
+    (document.body || document.documentElement)?.appendChild(el);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      try { el.remove(); } catch {}
+      resolve(true);
+    }));
+  } catch {
+    resolve(false);
+  }
+}))()`
+
+export async function wakeWebviewCompositor(frame, timeoutMs = DEFAULT_WAKE_TIMEOUT_MS) {
+  if (!frame || frame.isConnected === false || typeof frame.executeJavaScript !== 'function') return false
+  try {
+    return Boolean(await withTimeout(frame.executeJavaScript(WAKE_COMPOSITOR_SCRIPT, false), timeoutMs, 'wakeCompositor'))
+  } catch {
+    return false
+  }
 }
 
 function loadImage(dataUrl, timeoutMs = DEFAULT_DECODE_TIMEOUT_MS) {
@@ -88,19 +155,60 @@ export async function captureAnnotation(frame, viewport, items, settings, option
   const item = items[items.length - 1]
   const result = { shotDataUrl: '', overviewDataUrl: '' }
   if (!viewport || !item || (!detail && !overview)) return result
-  const captured = await captureWebviewViewport(frame, { timeoutMs: options.captureTimeoutMs })
+
+  let failureReason = ''
+  const reportFailure = (reason) => {
+    if (!failureReason && reason) {
+      failureReason = reason
+      if (typeof options.onCaptureFailure === 'function') {
+        try {
+          options.onCaptureFailure(reason)
+        } catch {}
+      }
+    }
+  }
+
+  let captured = null
+  if (options.prefetchedCapture) {
+    try {
+      const candidate = await options.prefetchedCapture
+      if (candidate?.dataUrl) captured = candidate
+    } catch {
+      // 预抓图失效时透明回退为即时抓图
+    }
+  }
+  if (!captured?.dataUrl) {
+    captured = await captureWebviewViewport(frame, {
+      viewport,
+      timeoutMs: options.captureTimeoutMs,
+      maxAttempts: options.maxAttempts,
+      wakeAfterMs: options.wakeAfterMs,
+      onFailure: (reason) => reportFailure(reason),
+    })
+  }
   if (!captured?.dataUrl) return result
   if (typeof options.onRawCaptured === 'function') {
     try {
       options.onRawCaptured(captured.dataUrl)
     } catch {}
   }
+
+  // 整屏底图只解码一次，复用于局部裁剪和总览合成，减半解码开销
+  let preloadedImage = null
+  try {
+    preloadedImage = await loadImage(captured.dataUrl, options.decodeTimeoutMs)
+  } catch (error) {
+    reportFailure(error?.timedOut ? 'decode_timeout' : 'decode_failed')
+    return result
+  }
+
   if (detail) {
     result.shotDataUrl = await cropTargetFromViewport(captured.dataUrl, viewport, item.rect, {
       ...detail,
       kind: item.kind,
       padding: item.kind === 'region' ? 14 : 24,
       decodeTimeoutMs: options.decodeTimeoutMs,
+      preloadedImage,
     })
   }
   if (overview) {
@@ -111,38 +219,88 @@ export async function captureAnnotation(frame, viewport, items, settings, option
     result.overviewDataUrl = await renderAnnotatedOverview(captured.dataUrl, viewport, sameSceneItems, {
       ...overview,
       decodeTimeoutMs: options.decodeTimeoutMs,
+      preloadedImage,
     })
+  }
+  if ((detail && !result.shotDataUrl) || (overview && !result.overviewDataUrl)) {
+    reportFailure('render_failed')
   }
   return result
 }
 
 export async function captureWebviewViewport(frame, options = {}) {
+  const onFailure = typeof options.onFailure === 'function' ? options.onFailure : null
   // webview 已脱离 DOM 时不再调用 capturePage，避免 Electron guest IPC 挂起。
-  if (!frame || frame.isConnected === false || typeof frame.capturePage !== 'function') return null
-  const timeoutMs = options.timeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS
-  try {
-    const nativeImg = await withTimeout(
-      Promise.resolve().then(() => frame.capturePage()),
-      timeoutMs,
-      'capturePage',
-    )
-    if (!nativeImg || (typeof nativeImg.isEmpty === 'function' && nativeImg.isEmpty())) {
-      return null
-    }
-    const dataUrl = typeof nativeImg.toDataURL === 'function' ? nativeImg.toDataURL() : ''
-    if (!dataUrl) return null
-    const size = typeof nativeImg.getSize === 'function' ? nativeImg.getSize() : null
-    return {
-      dataUrl,
-      pixelWidth: size?.width || 0,
-      pixelHeight: size?.height || 0,
-    }
-  } catch (error) {
-    if (error?.timedOut && typeof console !== 'undefined' && typeof console.warn === 'function') {
-      console.warn('[dsh-browser-mark] webview capturePage timed out; degrading without screenshot')
-    }
+  if (!frame || frame.isConnected === false) {
+    onFailure?.('detached')
     return null
   }
+  if (typeof frame.capturePage !== 'function') {
+    onFailure?.('no_capture_api')
+    return null
+  }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS
+  const maxAttempts = Number.isInteger(options.maxAttempts) && options.maxAttempts >= 1 ? options.maxAttempts : 2
+  const wakeAfterMs = options.wakeAfterMs ?? DEFAULT_WAKE_AFTER_MS
+  const viewport = options.viewport || null
+  let lastReason = 'capture_error'
+  let lastError = null
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (frame.isConnected === false) {
+      lastReason = 'detached'
+      break
+    }
+    if (attempt > 1) {
+      await wakeWebviewCompositor(frame)
+      if (frame.isConnected === false) {
+        lastReason = 'detached'
+        break
+      }
+    }
+    let wakeTimer = null
+    if (typeof frame.executeJavaScript === 'function' && wakeAfterMs > 0 && wakeAfterMs < timeoutMs) {
+      wakeTimer = setTimeout(() => {
+        void wakeWebviewCompositor(frame)
+      }, wakeAfterMs)
+    }
+    try {
+      const explicitRect = attempt > 1 && lastReason === 'empty_frame' && viewport?.width > 0 && viewport?.height > 0
+        ? { x: 0, y: 0, width: Math.max(1, Math.round(viewport.width)), height: Math.max(1, Math.round(viewport.height)) }
+        : undefined
+      const nativeImg = await withTimeout(
+        Promise.resolve().then(() => (explicitRect ? frame.capturePage(explicitRect) : frame.capturePage())),
+        timeoutMs,
+        'capturePage',
+      )
+      if (!nativeImg || (typeof nativeImg.isEmpty === 'function' && nativeImg.isEmpty())) {
+        lastReason = 'empty_frame'
+        continue
+      }
+      const dataUrl = nativeImageToDataUrl(nativeImg)
+      if (!dataUrl) {
+        lastReason = 'encode_failed'
+        continue
+      }
+      const size = typeof nativeImg.getSize === 'function' ? nativeImg.getSize() : null
+      return {
+        dataUrl,
+        pixelWidth: size?.width || 0,
+        pixelHeight: size?.height || 0,
+      }
+    } catch (error) {
+      lastError = error
+      lastReason = error?.timedOut ? 'timeout' : 'capture_error'
+    } finally {
+      if (wakeTimer) clearTimeout(wakeTimer)
+    }
+  }
+
+  if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+    console.warn(`[dsh-browser-mark] webview capturePage failed (${lastReason}); degrading without screenshot`, lastError?.message || '')
+  }
+  onFailure?.(lastReason, lastError)
+  return null
 }
 
 /**
@@ -157,7 +315,7 @@ export async function cropTargetFromViewport(viewportDataUrl, viewportSize, targ
   const isRegion = options.kind === 'region'
 
   try {
-    const img = await loadImage(viewportDataUrl, options.decodeTimeoutMs)
+    const img = options.preloadedImage || await loadImage(viewportDataUrl, options.decodeTimeoutMs)
     const sx = img.naturalWidth / vw
     const sy = img.naturalHeight / vh
 
@@ -217,7 +375,7 @@ export async function renderAnnotatedOverview(viewportDataUrl, viewportSize, ite
   const vh = Math.max(1, Number(viewportSize.height) || 1)
 
   try {
-    const img = await loadImage(viewportDataUrl, options.decodeTimeoutMs)
+    const img = options.preloadedImage || await loadImage(viewportDataUrl, options.decodeTimeoutMs)
     const { width: outW, height: outH } = outputSize(img.naturalWidth, img.naturalHeight, options.maxEdge || 1440)
     const sx = outW / vw
     const sy = outH / vh

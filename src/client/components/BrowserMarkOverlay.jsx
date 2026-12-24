@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { fetchMarkSettings, shotUrl } from '../core/api.js'
-import { captureAnnotation } from '../core/capture.js'
+import { captureAnnotation, captureWebviewViewport } from '../core/capture.js'
 import {
   addAnnotationItem,
   applyAfterAddBehavior,
@@ -16,6 +16,7 @@ import {
   hydrateFromHost,
   hydrateSettingsFromHost,
   openLightbox,
+  recaptureAnnotationItem,
   sendAllToAgent,
   setComposerOpen,
   setDrawerOpen,
@@ -48,7 +49,19 @@ import { IconClose, IconSend, IconTrash } from './Icons.jsx'
 import { RegionBoxLayer } from './RegionBoxLayer.jsx'
 
 const HOVER_THROTTLE_MS = 45
+const PREFETCH_MAX_AGE_MS = 45000
 const fallbackT = createFallbackTranslator('zh')
+
+function formatCaptureReason(t, reason) {
+  const known = ['timeout', 'empty_frame', 'no_capture_api', 'decode_timeout', 'decode_failed', 'detached']
+  if (reason && known.includes(reason)) return t(`ui.captureReason.${reason}`)
+  return t('ui.captureReason.default')
+}
+
+function buildPrefetchKey(url, viewport) {
+  if (!viewport) return ''
+  return `${url || ''}|${Math.round(viewport.width)}x${Math.round(viewport.height)}`
+}
 
 function isFrameVisible(el) {
   if (!el || !el.isConnected) return false
@@ -141,6 +154,7 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
   const [pickedTarget, setPickedTarget] = useState(null)
   const [editingPin, setEditingPin] = useState(null)
   const [regionHasBox, setRegionHasBox] = useState(false)
+  const [recapturingId, setRecapturingId] = useState(null)
 
   const pickPointRef = useRef({ x: 0, y: 0, depth: 0 })
   const hoverPendingRef = useRef(false)
@@ -154,6 +168,7 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
   const activeDocIdRef = useRef('')
   const commitSeqRef = useRef(0)
   const wakePinTrackRef = useRef(null)
+  const prefetchRef = useRef(null)
   frameRef.current = frameState.frame
   activeDocIdRef.current = activeDocId
 
@@ -598,6 +613,7 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
   // 选块模式下允许滚轮滚动网页，不再需要频繁切回浏览
   const handlePickWheel = (e) => {
     if (pickedTarget || !frameState.frame || !captureLayerRef.current) return
+    prefetchRef.current = null
     const r = captureLayerRef.current.getBoundingClientRect()
     const acc = wheelAccumRef.current
     acc.dx += e.deltaX
@@ -680,7 +696,21 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
       const id = `bm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
       const { sessionId, items, snapshotId } = getMarkState()
       const nextIndex = items.length + 1
-      const settings = await fetchMarkSettings({ timeoutMs: 6000 }).catch(() => null)
+
+      // 若用户在输入批注期间已完成后台预抓图，保存时直接复用，避免再等 Electron capturePage
+      const prefetchKey = buildPrefetchKey(frameMeta.url, viewport)
+      const cachedPrefetch = prefetchRef.current
+      const usablePrefetch = cachedPrefetch &&
+        cachedPrefetch.frame === frame &&
+        cachedPrefetch.key === prefetchKey &&
+        Date.now() - cachedPrefetch.createdAt <= PREFETCH_MAX_AGE_MS
+        ? cachedPrefetch.promise
+        : null
+      prefetchRef.current = null
+
+      const settings = await fetchMarkSettings({ timeoutMs: 4000 }).catch(() => (
+        getMarkState().settingsHydrated ? getMarkState().settings : null
+      ))
       if (commitId !== commitSeqRef.current) return false
       if (!settings) {
         showToast('error', t('ui.toastSettingsFail'))
@@ -697,7 +727,12 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
         sceneKey,
       }
       const previewItems = [...items, { ...enrichedBase, id, index: nextIndex }]
+      let captureFailReason = ''
       const { shotDataUrl, overviewDataUrl } = await captureAnnotation(frame, viewport, previewItems, settings, {
+        prefetchedCapture: usablePrefetch,
+        onCaptureFailure: (reason) => {
+          if (!captureFailReason) captureFailReason = reason
+        },
         onRawCaptured: (rawDataUrl) => {
           cacheRawSceneViewport(sceneKey, {
             dataUrl: rawDataUrl,
@@ -731,9 +766,15 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
       )
       if (!added || commitId !== commitSeqRef.current) return false
       applyAfterAddBehavior(settings)
-      const missing = (['both', 'detail'].includes(settings.scope) && !shotDataUrl) ||
-        (['both', 'overview'].includes(settings.scope) && !overviewDataUrl)
-      if (missing) showToast('info', t('ui.toastAddedPartial', { index: nextIndex }))
+      const needDetail = ['both', 'detail'].includes(settings.scope)
+      const needOverview = ['both', 'overview'].includes(settings.scope)
+      const allMissing = (needDetail || needOverview) && !shotDataUrl && !overviewDataUrl
+      const partialMissing = (needDetail && !shotDataUrl) || (needOverview && !overviewDataUrl)
+      if (allMissing) {
+        showToast('error', t('ui.toastAddedNoShot', { index: nextIndex, reason: formatCaptureReason(t, captureFailReason) }), 5000)
+      } else if (partialMissing) {
+        showToast('info', t('ui.toastAddedPartialReason', { index: nextIndex, reason: formatCaptureReason(t, captureFailReason) }), 4200)
+      }
       else showToast('ok', t('ui.toastAdded', { index: nextIndex, kind: t(itemBase.kind === 'region' ? 'ui.region' : 'ui.pick') }))
       return true
     } catch (error) {
@@ -742,6 +783,62 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
       }
       return false
     }
+  }
+
+  // 在批注列表对缺图条目一键补拍，复用当前视口重新裁剪局部图与同场景总览图
+  const handleRecaptureItem = async (item) => {
+    const frame = frameRef.current
+    const viewport = frameState.rect
+      ? { width: frameState.rect.width, height: frameState.rect.height }
+      : null
+    if (!frame || !viewport || !item) {
+      showToast('error', t('ui.toastRecaptureFail', { reason: formatCaptureReason(t, 'detached') }))
+      return false
+    }
+    const settings = await fetchMarkSettings({ timeoutMs: 4000 }).catch(() => (
+      getMarkState().settingsHydrated ? getMarkState().settings : null
+    ))
+    if (!settings) {
+      showToast('error', t('ui.toastSettingsFail'))
+      return false
+    }
+    applyLocalSettings(settings)
+    const livePin = getMarkState().livePins?.[item.id]
+    const targetRect = livePin?.visible && livePin?.rect ? livePin.rect : item.rect
+    const allItems = getMarkState().items
+    const targetWithRect = { ...item, rect: targetRect }
+    const orderedItems = [...allItems.filter((entry) => entry.id !== item.id), targetWithRect]
+    let failReason = ''
+    const { shotDataUrl, overviewDataUrl } = await captureAnnotation(frame, viewport, orderedItems, settings, {
+      onCaptureFailure: (reason) => {
+        if (!failReason) failReason = reason
+      },
+      onRawCaptured: (rawDataUrl) => {
+        if (item.sceneKey) {
+          cacheRawSceneViewport(item.sceneKey, {
+            dataUrl: rawDataUrl,
+            viewport,
+            pageUrl: item.pageUrl,
+            pageTitle: item.pageTitle,
+          })
+        }
+      },
+    })
+    if (!shotDataUrl && !overviewDataUrl) {
+      showToast('error', t('ui.toastRecaptureFail', { reason: formatCaptureReason(t, failReason) }), 4200)
+      return false
+    }
+    const frameMeta = getFrameMeta(frame)
+    const ok = await recaptureAnnotationItem(item.id, {
+      shotDataUrl,
+      overviewDataUrl,
+      overviewSceneKey: item.sceneKey || '',
+      pageUrl: frameMeta.url || item.pageUrl,
+      pageTitle: frameMeta.title || item.pageTitle,
+      viewport,
+    })
+    if (ok) showToast('ok', t('ui.toastRecaptured', { index: item.index }))
+    return ok
   }
 
   const handleConfirmElement = async (comment) => {
@@ -809,6 +906,34 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
   const activeReticle = pickedTarget || hoverTarget
   const currentUrl = frameState.url
   const composerPopoverStyle = computeComposerPopoverStyle(store.composerAnchorRect)
+
+  // 页面、视口或截图范围变化时清空旧的预抓图缓存
+  useEffect(() => {
+    prefetchRef.current = null
+  }, [frameState.frame, frameState.url, frameState.docKey, viewport?.width, viewport?.height, store.settings.scope])
+
+  // 选块或画完框选弹出批注浮窗后，趁用户打字时在后台静默预抓一帧视口底图，点保存时零等待
+  useEffect(() => {
+    const waitingForComment = Boolean(pickedTarget) || (store.mode === 'region' && regionHasBox)
+    if (!waitingForComment) {
+      prefetchRef.current = null
+      return undefined
+    }
+    if (store.settings.scope === 'none' || !frameState.frame || !viewport) return undefined
+    const frame = frameState.frame
+    const key = buildPrefetchKey(frameState.url, viewport)
+    const existing = prefetchRef.current
+    if (existing && existing.frame === frame && existing.key === key && Date.now() - existing.createdAt < 30000) {
+      return undefined
+    }
+    const timer = setTimeout(() => {
+      const latest = prefetchRef.current
+      if (latest && latest.frame === frame && latest.key === key && Date.now() - latest.createdAt < 30000) return
+      const promise = captureWebviewViewport(frame, { viewport, onFailure: () => {} }).catch(() => null)
+      prefetchRef.current = { frame, key, createdAt: Date.now(), promise }
+    }, 90)
+    return () => clearTimeout(timer)
+  }, [pickedTarget, store.mode, regionHasBox, store.settings.scope, frameState.frame, frameState.url, viewport?.width, viewport?.height])
 
   const samePageItems = store.items.filter((item) => isSamePageDocument(item, activeDocId, currentUrl))
   const showOffscreenCompass = Boolean(store.pinsVisible && store.mode !== 'region' && samePageItems.length > 0)
@@ -1081,6 +1206,7 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
               onPreviewImage={(src, alt) => openLightbox(src, alt)}
               onOpenQuickSettings={() => setQuickSettingsOpen(true)}
               onUpdateComment={(id, text) => updateAnnotationComment(id, text)}
+              onRecaptureItem={handleRecaptureItem}
               onDeleteItem={(id) => void deleteAnnotationItem(id)}
               onClearAll={() => void clearAllAnnotations()}
               onSendAll={() => void handleSendAll()}
@@ -1181,6 +1307,25 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
                       >
                         <img className="bm-thumb" src={thumb} alt={`#${item.index}`} />
                       </button>
+                    ) : (store.settings.scope === 'both' || store.settings.scope === 'detail') ? (
+                      <div className="bm-missing-shot">
+                        <span className="bm-missing-shot-tag">{t('ui.missingShot')}</span>
+                        <button
+                          type="button"
+                          className="bm-link-btn is-accent"
+                          disabled={store.sending || store.syncing || recapturingId === item.id}
+                          onClick={async () => {
+                            setRecapturingId(item.id)
+                            try {
+                              await handleRecaptureItem(item)
+                            } finally {
+                              setRecapturingId((cur) => (cur === item.id ? null : cur))
+                            }
+                          }}
+                        >
+                          {recapturingId === item.id ? t('ui.recapturing') : t('ui.recapture')}
+                        </button>
+                      </div>
                     ) : null}
                     <button
                       type="button"

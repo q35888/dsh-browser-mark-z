@@ -840,6 +840,24 @@
   cursor: pointer;
 }
 .bm-link-btn:hover { color: var(--bm-ink); background: var(--bm-bg-2); }
+.bm-link-btn.is-accent { color: var(--bm-accent); font-weight: 600; }
+.bm-link-btn.is-accent:hover { color: var(--bm-accent); background: color-mix(in srgb, var(--bm-accent) 12%, transparent); }
+.bm-link-btn:disabled { opacity: .5; cursor: default; }
+
+.bm-missing-shot {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.bm-missing-shot-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font: 500 10.5px/1.2 var(--bm-font);
+  color: var(--bm-danger);
+  background: color-mix(in srgb, var(--bm-danger) 12%, transparent);
+}
 
 /* ===== 批注清单抽屉 & 对话框上浮卡 ===== */
 .bm-drawer {

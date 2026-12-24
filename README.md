@@ -61,7 +61,7 @@ npm run verify
 
 ## 环境要求
 
-- DeepSeek Harness `^0.3.0-rc.4`（桌面端侧栏浏览器 `<webview>` 截图能力）
+- DeepSeek Harness `^0.3.0-rc.4 || ^0.4.0-alpha.1`（桌面端侧栏浏览器 `<webview>` 截图能力）
 - Node.js `>= 20`
 
 ## 开发与测试

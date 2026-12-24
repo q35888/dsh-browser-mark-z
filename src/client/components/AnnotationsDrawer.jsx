@@ -17,6 +17,7 @@ export function AnnotationsDrawer({
   onPreviewImage,
   onOpenQuickSettings,
   onUpdateComment,
+  onRecaptureItem,
   onDeleteItem,
   onClearAll,
   onSendAll,
@@ -24,6 +25,7 @@ export function AnnotationsDrawer({
 }) {
   const [editingId, setEditingId] = useState(null)
   const [draft, setDraft] = useState('')
+  const [recapturingId, setRecapturingId] = useState(null)
   const shortcutLabel = useMemo(() => getSubmitShortcutLabel(), [])
 
   const startEdit = (item) => {
@@ -36,6 +38,7 @@ export function AnnotationsDrawer({
   }
 
   const noImages = settings.scope === 'none'
+  const expectsDetailShot = settings.scope === 'both' || settings.scope === 'detail'
   const manualOnly = settings.autoAttach === false
 
   return (
@@ -149,6 +152,27 @@ export function AnnotationsDrawer({
                     >
                       <img className="bm-thumb" src={thumb} alt={`#${item.index}`} />
                     </button>
+                  ) : expectsDetailShot ? (
+                    <div className="bm-missing-shot">
+                      <span className="bm-missing-shot-tag">{t('ui.missingShot')}</span>
+                      {typeof onRecaptureItem === 'function' ? (
+                        <button
+                          type="button"
+                          className="bm-link-btn is-accent"
+                          disabled={sending || recapturingId === item.id}
+                          onClick={async () => {
+                            setRecapturingId(item.id)
+                            try {
+                              await onRecaptureItem(item)
+                            } finally {
+                              setRecapturingId((cur) => (cur === item.id ? null : cur))
+                            }
+                          }}
+                        >
+                          {recapturingId === item.id ? t('ui.recapturing') : t('ui.recapture')}
+                        </button>
+                      ) : null}
+                    </div>
                   ) : null}
                   <div className="bm-drawer-row-actions">
                     {!isEditing ? (
