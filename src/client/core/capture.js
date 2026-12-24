@@ -4,7 +4,41 @@ const DEFAULT_CAPTURE_TIMEOUT_MS = 5000
 const DEFAULT_DECODE_TIMEOUT_MS = 4000
 const DEFAULT_WAKE_AFTER_MS = 350
 const DEFAULT_WAKE_TIMEOUT_MS = 450
-const RAW_JPEG_QUALITY = 92
+const RAW_JPEG_QUALITY = 96
+
+/**
+ * 优先输出 WebP（高对比度界面中文小字更干净且体积省 25–35%），运行环境不支持 WebP 编码时自动回退 JPEG。
+ */
+export function encodeCanvas(canvas, quality = 0.88) {
+  try {
+    const webp = canvas.toDataURL('image/webp', quality)
+    if (typeof webp === 'string' && webp.startsWith('data:image/webp;')) return webp
+  } catch {
+    // 回退到 JPEG
+  }
+  return canvas.toDataURL('image/jpeg', quality)
+}
+
+/**
+ * 当开启总览图且目标框已覆盖视口主体时，再单独裁局部图几乎与总览重合且像素密度无增益，
+ * 直接跳过重复局部图可省近一半图片 token。
+ */
+export function shouldSkipRedundantDetail(viewport, targetRect) {
+  if (!viewport || !targetRect) return false
+  const vw = Math.max(1, Number(viewport.width) || 0)
+  const vh = Math.max(1, Number(viewport.height) || 0)
+  const left = Math.max(0, Number(targetRect.x) || 0)
+  const top = Math.max(0, Number(targetRect.y) || 0)
+  const right = Math.min(vw, (Number(targetRect.x) || 0) + (Number(targetRect.width) || 0))
+  const bottom = Math.min(vh, (Number(targetRect.y) || 0) + (Number(targetRect.height) || 0))
+  const visW = Math.max(0, right - left)
+  const visH = Math.max(0, bottom - top)
+  if (visW <= 0 || visH <= 0) return false
+  const widthRatio = visW / vw
+  const heightRatio = visH / vh
+  const areaRatio = (visW * visH) / (vw * vh)
+  return areaRatio >= 0.55 || (widthRatio >= 0.75 && heightRatio >= 0.55)
+}
 
 /**
  * 基于 Electron webview.capturePage() 的无闪烁、Retina DPI 无关截图与标注合成引擎。
@@ -202,15 +236,6 @@ export async function captureAnnotation(frame, viewport, items, settings, option
     return result
   }
 
-  if (detail) {
-    result.shotDataUrl = await cropTargetFromViewport(captured.dataUrl, viewport, item.rect, {
-      ...detail,
-      kind: item.kind,
-      padding: item.kind === 'region' ? 14 : 24,
-      decodeTimeoutMs: options.decodeTimeoutMs,
-      preloadedImage,
-    })
-  }
   if (overview) {
     const activeSceneKey = item.sceneKey || ''
     const sameSceneItems = activeSceneKey
@@ -222,7 +247,27 @@ export async function captureAnnotation(frame, viewport, items, settings, option
       preloadedImage,
     })
   }
-  if ((detail && !result.shotDataUrl) || (overview && !result.overviewDataUrl)) {
+  const skipDetail = Boolean(
+    detail &&
+    result.overviewDataUrl &&
+    shouldSkipRedundantDetail(viewport, item.rect),
+  )
+  if (skipDetail) {
+    if (typeof options.onDetailSkipped === 'function') {
+      try {
+        options.onDetailSkipped('covered_by_overview')
+      } catch {}
+    }
+  } else if (detail) {
+    result.shotDataUrl = await cropTargetFromViewport(captured.dataUrl, viewport, item.rect, {
+      ...detail,
+      kind: item.kind,
+      padding: item.kind === 'region' ? 22 : 36,
+      decodeTimeoutMs: options.decodeTimeoutMs,
+      preloadedImage,
+    })
+  }
+  if ((detail && !skipDetail && !result.shotDataUrl) || (overview && !result.overviewDataUrl)) {
     reportFailure('render_failed')
   }
   return result
@@ -310,7 +355,7 @@ export async function cropTargetFromViewport(viewportDataUrl, viewportSize, targ
   if (!viewportDataUrl || !viewportSize || !targetRect) return ''
   const vw = Math.max(1, Number(viewportSize.width) || 1)
   const vh = Math.max(1, Number(viewportSize.height) || 1)
-  const pad = Number.isFinite(Number(options.padding)) ? Number(options.padding) : 20
+  const pad = Number.isFinite(Number(options.padding)) ? Number(options.padding) : 32
   const highlight = options.highlight !== false
   const isRegion = options.kind === 'region'
 
@@ -360,7 +405,7 @@ export async function cropTargetFromViewport(viewportDataUrl, viewportSize, targ
       ctx.restore()
     }
 
-    return canvas.toDataURL('image/jpeg', options.jpegQuality ?? 0.88)
+    return encodeCanvas(canvas, options.jpegQuality ?? 0.88)
   } catch {
     return ''
   }
@@ -445,7 +490,7 @@ export async function renderAnnotatedOverview(viewportDataUrl, viewportSize, ite
       ctx.restore()
     }
 
-    return canvas.toDataURL('image/jpeg', options.jpegQuality ?? 0.86)
+    return encodeCanvas(canvas, options.jpegQuality ?? 0.86)
   } catch {
     return ''
   }

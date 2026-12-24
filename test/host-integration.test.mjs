@@ -118,6 +118,8 @@ test('host router enforces fail-closed auth and delivers multimodal followup on 
     assert.equal(followups[0].source.kind, SOURCE_KIND)
     assert.equal(followups[0].source.form, 'direct')
     assert.equal(followups[0].content.filter((b) => b.type === 'image').length, 2)
+    assert.equal(followups[0].content.filter((b) => b.type === 'image')[0].attachment.name, 'page-mark-overview.png')
+    assert.equal(followups[0].content.filter((b) => b.type === 'image')[1].attachment.name, 'page-mark-1-region.png')
     assert.match(followups[0].content[0].text, /弹窗底部按钮对齐异常/)
     assert.equal(followups[0].content[1].text, '请优先处理')
 

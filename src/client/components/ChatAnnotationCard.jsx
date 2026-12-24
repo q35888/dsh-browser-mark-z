@@ -191,12 +191,15 @@ export function ChatAnnotationCard({ node, loadImage, t }) {
     return () => clearTimeout(timer)
   }, [focusScreen])
 
-  const imageFor = name => data.attachments?.find(ref => ref.name === name)
+  const detailImageFor = (indexNum, kind) => {
+    const re = new RegExp(`^page-mark-${indexNum}-${kind}\\.(?:webp|jpe?g|png)$`, 'i')
+    return data.attachments?.find((ref) => re.test(ref?.name || ''))
+  }
 
   // 支持单屏与多屏总览图
   const overviewEntries = []
   const sceneIndexByKey = new Map()
-  const namedOverviews = (data.attachments || []).filter((ref) => /^page-mark-overview(?:-\d+)?\.jpg$/.test(ref?.name || ''))
+  const namedOverviews = (data.attachments || []).filter((ref) => /^page-mark-overview(?:-\d+)?\.(?:webp|jpe?g|png)$/i.test(ref?.name || ''))
   if (namedOverviews.length > 0) {
     namedOverviews.forEach((att, idx) => {
       const meta = data.overviewShots?.[idx]
@@ -226,10 +229,14 @@ export function ChatAnnotationCard({ node, loadImage, t }) {
   const zoomHint = t('ui.lightboxZoomHint')
   const pageContext = buildPageContextLabel(data.pageUrl, data.pageTitle)
   const hasAnyDetailShot = items.some((item) => {
-    const detail = imageFor(`page-mark-${item.index}-${item.kind === 'region' ? 'region' : 'element'}.jpg`)
+    const detail = detailImageFor(item.index, item.kind === 'region' ? 'region' : 'element')
     return Boolean(detail || (item.shot && !data.attachments?.length && data.attachedImages))
   })
-  const isSingleFeatured = items.length === 1 && hasAnyDetailShot
+  // 单条批注（例如大框跳过重复局部图或仅总览模式）直接以总览图作为卡片主图，避免图文割裂
+  const singleOverviewFallback = items.length === 1 && !hasAnyDetailShot && overviewEntries.length === 1
+    ? overviewEntries[0]
+    : null
+  const isSingleFeatured = items.length === 1 && (hasAnyDetailShot || Boolean(singleOverviewFallback))
   const gridColsClass = items.length === 1
     ? 'is-single'
     : items.length === 2
@@ -362,9 +369,13 @@ export function ChatAnnotationCard({ node, loadImage, t }) {
               {items.map((item, idx) => {
                 const indexNum = item.index || idx + 1
                 const kind = item.kind === 'region' ? 'region' : 'element'
-                const detail = imageFor(`page-mark-${indexNum}-${kind}.jpg`)
-                const showDetail = Boolean(detail || (item.shot && !data.attachments?.length && data.attachedImages))
+                const detail = detailImageFor(indexNum, kind)
+                const hasOwnDetail = Boolean(detail || (item.shot && !data.attachments?.length && data.attachedImages))
+                const mediaAttachment = hasOwnDetail ? detail : singleOverviewFallback?.attachment || null
+                const mediaFilename = hasOwnDetail ? item.shot : singleOverviewFallback?.filename || ''
+                const showDetail = Boolean(hasOwnDetail || singleOverviewFallback)
                 const screenIndex = multiScreen && item.sceneKey ? (sceneIndexByKey.get(item.sceneKey) || 0) : 0
+                const showOverviewLink = !showDetail && overviewEntries.length > 0
                 const kindLabel = t(kind === 'region' ? 'receiptRegion' : 'receiptPick')
                 const techHint = buildTechTooltip(item)
                 const commentText = (item.comment || '').trim()
@@ -383,9 +394,9 @@ export function ChatAnnotationCard({ node, loadImage, t }) {
                         <ReceiptImage
                           btnClassName="bm-tile-img-btn"
                           className="bm-tile-img"
-                          attachment={detail}
+                          attachment={mediaAttachment}
                           loadImage={loadImage}
-                          filename={item.shot}
+                          filename={mediaFilename}
                           alt={lightCaption}
                           unavailable={t('receiptImageUnavailable')}
                           zoomHint={zoomHint}
@@ -424,6 +435,15 @@ export function ChatAnnotationCard({ node, loadImage, t }) {
                             title={t('receiptOverview')}
                           >
                             {t('ui.cardScreenIndex', { index: screenIndex })}
+                          </button>
+                        ) : showOverviewLink ? (
+                          <button
+                            type="button"
+                            className="bm-tile-screen-btn"
+                            onClick={() => jumpToOverviewScreen(1)}
+                            title={t('receiptOverview')}
+                          >
+                            {t('ui.cardTabOverview')}
                           </button>
                         ) : null}
                       </div>

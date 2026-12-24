@@ -94,7 +94,7 @@ test('captureWebviewViewport prefers nativeImg.toJPEG over lossless PNG toDataUR
       isEmpty: () => false,
       toJPEG: (q) => {
         jpegCalled += 1
-        assert.equal(q, 92)
+        assert.equal(q, 96)
         return new Uint8Array([0xff, 0xd8, 0xff, 0xd9])
       },
       toDataURL: () => {
@@ -172,4 +172,105 @@ test('captureAnnotation reuses prefetchedCapture without calling capturePage and
   const noApi = await capture.captureWebviewViewport({ isConnected: true }, { onFailure: (r) => { apiReason = r } })
   assert.equal(noApi, null)
   assert.equal(apiReason, 'no_capture_api')
+})
+
+test('encodeCanvas prefers WebP and falls back to JPEG when WebP is unsupported', () => {
+  const webpCanvas = {
+    toDataURL(mime, quality) {
+      if (mime === 'image/webp') return `data:image/webp;base64,WEBP_${quality}`
+      return `data:image/jpeg;base64,JPEG_${quality}`
+    },
+  }
+  assert.equal(capture.encodeCanvas(webpCanvas, 0.88), 'data:image/webp;base64,WEBP_0.88')
+
+  // 模拟浏览器不支持 webp 时按规范回退返回 png，应自动改用 jpeg 而非放大成无损 png
+  const pngFallbackCanvas = {
+    toDataURL(mime, quality) {
+      if (mime === 'image/webp') return 'data:image/png;base64,BIGPNG'
+      return `data:image/jpeg;base64,JPEG_${quality}`
+    },
+  }
+  assert.equal(capture.encodeCanvas(pngFallbackCanvas, 0.86), 'data:image/jpeg;base64,JPEG_0.86')
+})
+
+test('shouldSkipRedundantDetail skips viewport-dominating boxes while keeping cards and narrow headers', () => {
+  const vp = { width: 1344, height: 974 }
+  // 图谱页大框（81% 宽 × 57% 高）：总览像素密度已等同局部图，应跳过重复局部
+  assert.equal(capture.shouldSkipRedundantDetail(vp, { x: 244, y: 345, width: 1089, height: 556 }), true)
+  // 近全屏大框（>55% 面积）：跳过重复局部
+  assert.equal(capture.shouldSkipRedundantDetail(vp, { x: 40, y: 40, width: 1100, height: 700 }), true)
+  // 常规卡片（33% 宽 × 60% 高，20% 面积）：保留高清局部图
+  assert.equal(capture.shouldSkipRedundantDetail(vp, { x: 384, y: 257, width: 407, height: 583 }), false)
+  // 顶部通栏导航（97% 宽 × 8% 高）：保留局部缩略图方便辨认
+  assert.equal(capture.shouldSkipRedundantDetail(vp, { x: 20, y: 0, width: 1300, height: 78 }), false)
+})
+
+test('captureAnnotation skips redundant detail on large box with overview and uses expanded padding on normal elements', async (t) => {
+  const prevImage = globalThis.Image
+  const prevDocument = globalThis.document
+  const drawCalls = []
+  globalThis.Image = class MockImage {
+    constructor() {
+      this.naturalWidth = 2688
+      this.naturalHeight = 1948
+    }
+    set src(_v) {
+      queueMicrotask(() => this.onload?.())
+    }
+  }
+  globalThis.document = {
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        drawImage: (...args) => drawCalls.push(args),
+        save() {},
+        restore() {},
+        strokeRect() {},
+        fillRect() {},
+        setLineDash() {},
+        beginPath() {},
+        arc() {},
+        fill() {},
+        fillText() {},
+      }),
+      toDataURL: (mime) => (mime === 'image/webp' ? 'data:image/webp;base64,UklGRg==' : 'data:image/jpeg;base64,/9j/'),
+    }),
+  }
+  t.after(() => {
+    globalThis.Image = prevImage
+    globalThis.document = prevDocument
+  })
+
+  const vp = { width: 1344, height: 974 }
+  const prefetched = Promise.resolve({ dataUrl: 'data:image/jpeg;base64,/9j/', pixelWidth: 2688, pixelHeight: 1948 })
+
+  // 1) 大框 + both 模式：跳过重复局部图并回调 onDetailSkipped
+  let skippedReason = ''
+  const bigRes = await capture.captureAnnotation(
+    { isConnected: true },
+    vp,
+    [{ id: 'big', index: 1, kind: 'region', rect: { x: 244, y: 345, width: 1089, height: 556 } }],
+    { quality: 'balanced', scope: 'both' },
+    { prefetchedCapture: prefetched, onDetailSkipped: (r) => { skippedReason = r } },
+  )
+  assert.equal(skippedReason, 'covered_by_overview')
+  assert.equal(bigRes.shotDataUrl, '')
+  assert.equal(bigRes.overviewDataUrl, 'data:image/webp;base64,UklGRg==')
+
+  // 2) 常规小元素 + detail 模式：使用扩大后的 36px 留白并输出 WebP
+  drawCalls.length = 0
+  const smallRes = await capture.captureAnnotation(
+    { isConnected: true },
+    vp,
+    [{ id: 'sm', index: 1, kind: 'element', rect: { x: 200, y: 200, width: 100, height: 40 } }],
+    { quality: 'balanced', scope: 'detail' },
+    { prefetchedCapture: prefetched },
+  )
+  assert.equal(smallRes.shotDataUrl, 'data:image/webp;base64,UklGRg==')
+  assert.equal(smallRes.overviewDataUrl, '')
+  // Retina 2x：cropX = 200-36 = 164 -> srcX = 328；cropW = 100+72 = 172 -> srcW = 344
+  assert.equal(drawCalls.length, 1)
+  assert.equal(drawCalls[0][1], 328)
+  assert.equal(drawCalls[0][3], 344)
 })

@@ -63,6 +63,16 @@ function buildPrefetchKey(url, viewport) {
   return `${url || ''}|${Math.round(viewport.width)}x${Math.round(viewport.height)}`
 }
 
+function resolveSceneOverviewThumb(item, overviewShots, overviewShot) {
+  if (Array.isArray(overviewShots) && overviewShots.length > 0) {
+    const matched = item.sceneKey
+      ? overviewShots.find((entry) => entry?.shot && entry.sceneKey === item.sceneKey)
+      : overviewShots[overviewShots.length - 1]
+    return matched?.shot ? shotUrl(matched.shot) : ''
+  }
+  return !item.sceneKey && overviewShot ? shotUrl(overviewShot) : ''
+}
+
 function isFrameVisible(el) {
   if (!el || !el.isConnected) return false
   const rect = el.getBoundingClientRect()
@@ -728,10 +738,14 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
       }
       const previewItems = [...items, { ...enrichedBase, id, index: nextIndex }]
       let captureFailReason = ''
+      let detailCoveredByOverview = false
       const { shotDataUrl, overviewDataUrl } = await captureAnnotation(frame, viewport, previewItems, settings, {
         prefetchedCapture: usablePrefetch,
         onCaptureFailure: (reason) => {
           if (!captureFailReason) captureFailReason = reason
+        },
+        onDetailSkipped: () => {
+          detailCoveredByOverview = true
         },
         onRawCaptured: (rawDataUrl) => {
           cacheRawSceneViewport(sceneKey, {
@@ -766,7 +780,7 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
       )
       if (!added || commitId !== commitSeqRef.current) return false
       applyAfterAddBehavior(settings)
-      const needDetail = ['both', 'detail'].includes(settings.scope)
+      const needDetail = ['both', 'detail'].includes(settings.scope) && !detailCoveredByOverview
       const needOverview = ['both', 'overview'].includes(settings.scope)
       const allMissing = (needDetail || needOverview) && !shotDataUrl && !overviewDataUrl
       const partialMissing = (needDetail && !shotDataUrl) || (needOverview && !overviewDataUrl)
@@ -1191,6 +1205,8 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
             <AnnotationsDrawer
               t={t}
               items={store.items}
+              overviewShots={store.overviewShots}
+              overviewShot={store.overviewShot}
               settings={store.settings}
               sending={store.sending}
               onSelectItem={(item) => {
@@ -1264,7 +1280,7 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
           </div>
           <ul className="bm-drawer-list">
             {store.items.map((item) => {
-              const thumb = item.shotDataUrl || shotUrl(item.shot)
+              const thumb = item.shotDataUrl || shotUrl(item.shot) || resolveSceneOverviewThumb(item, store.overviewShots, store.overviewShot)
               return (
                 <li key={item.id} className="bm-drawer-row">
                   <div className="bm-drawer-content">
@@ -1307,7 +1323,7 @@ export function BrowserMarkOverlay({ t = fallbackT } = {}) {
                       >
                         <img className="bm-thumb" src={thumb} alt={`#${item.index}`} />
                       </button>
-                    ) : (store.settings.scope === 'both' || store.settings.scope === 'detail') ? (
+                    ) : store.settings.scope !== 'none' ? (
                       <div className="bm-missing-shot">
                         <span className="bm-missing-shot-tag">{t('ui.missingShot')}</span>
                         <button

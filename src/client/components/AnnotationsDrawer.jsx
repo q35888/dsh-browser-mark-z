@@ -5,12 +5,24 @@ import { IconClose, IconSend, IconSliders, IconTrash } from './Icons.jsx'
 
 const fallbackT = createFallbackTranslator('zh')
 
+function resolveSceneOverviewThumb(item, overviewShots, overviewShot) {
+  if (Array.isArray(overviewShots) && overviewShots.length > 0) {
+    const matched = item.sceneKey
+      ? overviewShots.find((entry) => entry?.shot && entry.sceneKey === item.sceneKey)
+      : overviewShots[overviewShots.length - 1]
+    return matched?.shot ? shotUrl(matched.shot) : ''
+  }
+  return !item.sceneKey && overviewShot ? shotUrl(overviewShot) : ''
+}
+
 /**
  * 悬浮在底部工具栏上方的批注清单面板：支持预览缩略图（可点开放大）、点选定位、行内编辑、单条删除、清空与一键发送。
  */
 export function AnnotationsDrawer({
   t = fallbackT,
   items,
+  overviewShots = [],
+  overviewShot = '',
   settings = {},
   sending,
   onSelectItem,
@@ -38,7 +50,7 @@ export function AnnotationsDrawer({
   }
 
   const noImages = settings.scope === 'none'
-  const expectsDetailShot = settings.scope === 'both' || settings.scope === 'detail'
+  const expectsAnyShot = settings.scope !== 'none'
   const manualOnly = settings.autoAttach === false
 
   return (
@@ -78,7 +90,7 @@ export function AnnotationsDrawer({
       ) : (
         <ul className="bm-drawer-list">
           {items.map((item) => {
-            const thumb = item.shotDataUrl || shotUrl(item.shot)
+            const thumb = item.shotDataUrl || shotUrl(item.shot) || resolveSceneOverviewThumb(item, overviewShots, overviewShot)
             const isEditing = editingId === item.id
             const targetText =
               item.kind === 'region'
@@ -152,7 +164,7 @@ export function AnnotationsDrawer({
                     >
                       <img className="bm-thumb" src={thumb} alt={`#${item.index}`} />
                     </button>
-                  ) : expectsDetailShot ? (
+                  ) : expectsAnyShot ? (
                     <div className="bm-missing-shot">
                       <span className="bm-missing-shot-tag">{t('ui.missingShot')}</span>
                       {typeof onRecaptureItem === 'function' ? (

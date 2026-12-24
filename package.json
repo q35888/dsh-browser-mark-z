@@ -1,6 +1,6 @@
 {
   "name": "dsh-browser-mark-z",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "type": "module",
   "description": "页面批注 Z — DeepSeek Harness 侧边栏浏览器可视化批注插件：支持元素选块与 8 手柄可调大小框选批注，宿主浮层免疫原生弹窗与毛玻璃虚化遮罩，提供截图画质/范围/上下文详细度设置、本地缓存管理与对话内回执卡片。",
   "license": "MIT",

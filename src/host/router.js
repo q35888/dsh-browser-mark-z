@@ -72,6 +72,11 @@ export async function buildBatchMessageContent(ctx, store, batch, extraText = ''
   // 收集本批全部候选截图（先各屏总览，再各条局部）
   const candidates = []
   const seen = new Set()
+  const shotExt = (shot) => {
+    if (shot?.mediaType === 'image/webp' || /\.webp$/i.test(shot?.filename || '')) return 'webp'
+    if (shot?.mediaType === 'image/png' || /\.png$/i.test(shot?.filename || '')) return 'png'
+    return 'jpg'
+  }
   const addCandidate = (shot, name) => {
     if (!shot?.filename || seen.has(shot.filename)) return
     seen.add(shot.filename)
@@ -85,13 +90,14 @@ export async function buildBatchMessageContent(ctx, store, batch, extraText = ''
       : []
 
   overviews.forEach((entry, idx) => {
-    const name = idx === 0 ? 'page-mark-overview.jpg' : `page-mark-overview-${idx + 1}.jpg`
+    const ext = shotExt(entry?.shot)
+    const name = idx === 0 ? `page-mark-overview.${ext}` : `page-mark-overview-${idx + 1}.${ext}`
     addCandidate(entry?.shot, name)
   })
   for (const item of batch.items || []) {
     if (item.shot) {
       const prefix = item.kind === 'region' ? 'region' : 'element'
-      addCandidate(item.shot, `page-mark-${item.index}-${prefix}.jpg`)
+      addCandidate(item.shot, `page-mark-${item.index}-${prefix}.${shotExt(item.shot)}`)
     }
   }
 
